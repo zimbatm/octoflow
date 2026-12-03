@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -158,6 +159,37 @@ func TestReplayWithMoreThanStoredStartsAtTheBeginning(t *testing.T) {
 	got, _ := f.read("/events/org/2?last=50", "", 2)
 	if want := "d4 d5"; strings.Join(ids(got), " ") != want {
 		t.Errorf("org 2 = %v, want %s", ids(got), want)
+	}
+}
+
+func TestReplaySearchStaysNearTheEndOfTheStream(t *testing.T) {
+	old := replayDepth
+	replayDepth = 8
+	t.Cleanup(func() { replayDepth = old })
+
+	f := newFixture(t)
+	f.publish("q1", "3", "push")
+	f.publish("q2", "3", "push")
+	f.publish("q3", "3", "push")
+	for i := 0; i < 10; i++ {
+		f.publish(fmt.Sprintf("n%d", i), "1", "push")
+	}
+	f.publish("q4", "3", "push")
+
+	// org 3 has 4 events, but only q4 in the last 8 messages
+	got, _ := f.read("/events/org/3?last=2", "", 1)
+	if want := "q4"; strings.Join(ids(got), " ") != want {
+		t.Errorf("org 3 last 2 = %v, want %s: the search must not count from the middle of the stream", ids(got), want)
+	}
+	// a route with no more than N events in the stream gets them all
+	got, _ = f.read("/events/org/3?last=4", "", 4)
+	if want := "q1 q2 q3 q4"; strings.Join(ids(got), " ") != want {
+		t.Errorf("org 3 last 4 = %v, want %s", ids(got), want)
+	}
+	// a busy route finds its N inside the window
+	got, _ = f.read("/events/org/1?last=3", "", 3)
+	if want := "n7 n8 n9"; strings.Join(ids(got), " ") != want {
+		t.Errorf("org 1 last 3 = %v, want %s", ids(got), want)
 	}
 }
 
