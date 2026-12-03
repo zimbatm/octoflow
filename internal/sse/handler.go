@@ -21,9 +21,8 @@ import (
 	"github.com/zimbatm/octoflow/pkg/events"
 )
 
-// maxLast bounds the replay a client can ask for with ?last=: the search for
-// its start costs more the further back it goes. A variable so tests can
-// lower it.
+// maxLast bounds the replay a client can ask for with ?last=. A variable
+// so tests can lower it.
 var maxLast = 1000
 
 const heartbeatEvery = 30 * time.Second
@@ -287,10 +286,10 @@ func (h *Handler) deleteConsumer(name string) {
 	}
 }
 
-// startSeqForLast returns the sequence from which exactly the last n
-// messages matching subjects remain, or 0 if the stream is empty. The
+// startSeqForLast returns the sequence from which the last n messages
+// matching subjects remain, or 0 if the stream is empty. The
 // stream holds fan-out copies of other subjects in between, so
-// LastSeq-n is wrong for any filter; a binary search on NumPending is not.
+// LastSeq-n is wrong for any filter; see searchStart.
 func (h *Handler) startSeqForLast(ctx context.Context, subjects []string, n int) (uint64, error) {
 	n = min(n, maxLast)
 	si, err := h.js.StreamInfo(h.stream)
@@ -323,17 +322,50 @@ func (h *Handler) startSeqForLast(ctx context.Context, subjects []string, n int)
 	return start, nil
 }
 
-// searchStart is a binary search on NumPending over [first, last].
+// replayDepth is how many stream messages before the last one a replay
+// search may count from. A count from the first message costs the server
+// nothing; a count from any other one loads each block on the shorter
+// side of it while the stream takes no publish: 11 seconds at the middle
+// of 19 million messages, longer than GitHub waits for a delivery. A
+// variable so tests can lower it.
+var replayDepth uint64 = 1 << 18
+
+// searchStart finds the last n matches in windows that grow back from
+// the end, then by binary search on NumPending in the window that holds
+// them. A route with more than n matches in the stream, but fewer in the
+// last replayDepth messages, starts at that depth with fewer than n.
 func (h *Handler) searchStart(ctx context.Context, subjects []string, n int, first, last uint64) (uint64, error) {
-	lo, hi := first, last
-	total, err := h.pendingFrom(subjects, lo)
+	total, err := h.pendingFrom(subjects, first)
 	if err != nil {
 		return 0, err
 	}
 	if total <= uint64(n) {
-		return lo, nil
+		return first, nil
+	}
+	lo := first
+	for w := max(uint64(n)*4, 1024); ; w *= 4 {
+		w = min(w, replayDepth)
+		if last-first < w {
+			lo = first
+			break
+		}
+		lo = last - w + 1
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+		p, err := h.pendingFrom(subjects, lo)
+		if err != nil {
+			return 0, err
+		}
+		if p >= uint64(n) {
+			break
+		}
+		if w == replayDepth {
+			return lo, nil
+		}
 	}
 	// invariant: pendingFrom(lo) >= n
+	hi := last
 	for lo < hi {
 		if err := ctx.Err(); err != nil {
 			return 0, err

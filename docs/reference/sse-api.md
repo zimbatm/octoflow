@@ -131,8 +131,12 @@ JetStream.
 - Each connection gets its own JetStream consumer, deleted when the
   connection ends and in any case one minute after it goes idle.
 - `last=N` counts only messages that match the subjects of the
-  connection, found by a binary search over the stream; the stream also
-  holds other subjects between them.
+  connection; the stream also holds other subjects between them. The
+  search looks at the last 262,144 messages of the stream, some hours
+  on a busy stream. A route with more than N events in the stream, but
+  fewer in that range, replays only those in the range. A route with
+  at most N events in the stream replays them all. Use `since` to go
+  further back.
 
 ## Where the replay starts
 
@@ -144,7 +148,8 @@ The first of these that the request has decides:
 | `since` | at the first event stored at or after that time |
 | `last=N`, or nothing (`last=50`) | at the last N events |
 
-- `last=N` needs a search, so it has a maximum. `Last-Event-ID` and
+- `last=N` needs a search, so it has a maximum and a depth (see
+  Behaviour). `Last-Event-ID` and
   `since` give NATS the start directly and have no maximum: a consumer
   that was away gets every event that it missed.
 - A long range is a lot of data. An event is 13 to 30 kB, and a busy
