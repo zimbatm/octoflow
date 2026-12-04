@@ -162,6 +162,11 @@ in
         default = null;
         description = "systemd EnvironmentFile with WEBHOOK_SECRET=. The receiver refuses to start without one unless the file also sets WEBHOOK_ALLOW_UNSIGNED=true.";
       };
+      accessLog = lib.mkOption {
+        type = lib.types.str;
+        default = "syslog:server=unix:/dev/log";
+        description = "Where nginx logs /webhook, as the first argument of access_log; the default is the one of NixOS. The line is the combined format, then rt= the seconds the request took and len= the bytes received: a delivery that GitHub gave up on shows whether it was large or slow.";
+      };
     };
 
     site = {
@@ -406,6 +411,9 @@ in
       commonHttpConfig = ''
         limit_conn_zone $binary_remote_addr zone=octoflow_sse:10m;
         limit_req_zone $binary_remote_addr zone=octoflow_req:10m rate=10r/s;
+        log_format octoflow_webhook '$remote_addr - $remote_user [$time_local] "$request" '
+          '$status $body_bytes_sent "$http_referer" "$http_user_agent" '
+          'rt=$request_time len=$request_length';
       '';
       virtualHosts.${cfg.domain} = {
         enableACME = true;
@@ -414,7 +422,10 @@ in
           proxyPass = "http://${cfg.webhook.listen}";
           # GitHub delivers up to 25 MB; the NixOS default of 10m would 413 them.
           # Only here: the host may serve other sites with the default.
-          extraConfig = "client_max_body_size 25m;";
+          extraConfig = ''
+            client_max_body_size 25m;
+            access_log ${cfg.webhook.accessLog} octoflow_webhook;
+          '';
         };
         # the dashboard page; it reads the SSE routes from its own origin
         locations."= /" = {
