@@ -18,6 +18,7 @@
 | `metricsTargets` | attrs of string, read-only | | the entries of `metricsListen` that something listens on: no `s3` without a bucket, no `public-ingest` without repositories, no `nats` without the local server; build a scrape configuration from it |
 | `webhook.listen` | string | `127.0.0.1:8180` | `WEBHOOK_LISTEN_ADDR` |
 | `webhook.environmentFile` | path or null | `null` | systemd `EnvironmentFile` with `WEBHOOK_SECRET=`; without a secret the unit fails unless the file sets `WEBHOOK_ALLOW_UNSIGNED=true` |
+| `webhook.accessLog` | string | `syslog:server=unix:/dev/log` | where nginx logs `/webhook`; the line is the combined format, then `rt=` the seconds the request took and `len=` the bytes received |
 | `site.title` | string | `Octoflow` | `SITE_TITLE`, the name on the landing page |
 | `site.intro` | string or null | `null` | `SITE_INTRO`, the introduction on the landing page |
 | `site.streams` | attrs of string | `{ }` | `SITE_STREAMS`: label to SSE route, the streams the landing page offers first |
