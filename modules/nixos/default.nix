@@ -169,6 +169,34 @@ in
       };
     };
 
+    shadow = {
+      enable = lib.mkEnableOption "the Rust rewrite beside the services. nginx sends it a copy of each delivery; it serves nothing public";
+      package = lib.mkOption {
+        type = lib.types.package;
+        default = flake.packages.${pkgs.stdenv.hostPlatform.system}.octoflow-rs;
+        defaultText = lib.literalExpression "octoflow-rs of this flake";
+      };
+      ingestListen = lib.mkOption {
+        type = lib.types.str;
+        default = "127.0.0.1:8190";
+      };
+      serveListen = lib.mkOption {
+        type = lib.types.str;
+        default = "127.0.0.1:8191";
+        description = "The SSE API of the shadow, to compare with the one of `sse.listen`.";
+      };
+      s3KeyPrefix = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = "github-events-rs";
+        description = "Where the shadow uploads its Parquet files in `s3.bucket`, apart from `s3.keyPrefix`. `null` uploads nothing, and then no file leaves the disk.";
+      };
+      retentionDays = lib.mkOption {
+        type = lib.types.ints.unsigned;
+        default = 30;
+        description = "Days that an uploaded file stays on the disk for replay; 0 keeps all.";
+      };
+    };
+
     site = {
       title = lib.mkOption {
         type = lib.types.str;
@@ -385,6 +413,59 @@ in
         environment.PUBLIC_REPOS = lib.concatStringsSep "," cfg.publicIngest.repos;
         inherit (cfg.publicIngest) environmentFile;
       };
+    }
+    // lib.optionalAttrs cfg.shadow.enable (
+      let
+        # the three units share one data directory, so one user
+        shadowUnit =
+          description: command: extra:
+          lib.recursiveUpdate {
+            inherit description;
+            wantedBy = [ "multi-user.target" ];
+            environment.OCTOFLOW_DATA_DIR = "/var/lib/octoflow-rs";
+            serviceConfig = hardening // {
+              User = "octoflow-rs";
+              StateDirectory = "octoflow-rs";
+              ExecStart = "${lib.getExe cfg.shadow.package} ${command}";
+            };
+          } extra;
+      in
+      {
+        octoflow-rs-ingest = shadowUnit "octoflow shadow receiver" "ingest" {
+          requires = [ "octoflow-rs-ingest.socket" ];
+          environment.WEBHOOK_LISTEN_ADDR = cfg.shadow.ingestListen;
+          serviceConfig.EnvironmentFile = lib.optional (
+            cfg.webhook.environmentFile != null
+          ) cfg.webhook.environmentFile;
+        };
+        octoflow-rs-serve = shadowUnit "octoflow shadow SSE server" "serve" {
+          after = [ "octoflow-rs-ingest.service" ];
+          environment.SSE_LISTEN_ADDR = cfg.shadow.serveListen;
+        };
+      }
+      // lib.optionalAttrs (cfg.s3.bucket != null && cfg.shadow.s3KeyPrefix != null) {
+        octoflow-rs-archive = shadowUnit "octoflow shadow backup to S3" "archive" {
+          wants = [ "network-online.target" ];
+          after = [
+            "network-online.target"
+            "octoflow-rs-ingest.service"
+          ];
+          environment = s3Environment // {
+            S3_KEY_PREFIX = cfg.shadow.s3KeyPrefix;
+            OCTOFLOW_RETENTION_DAYS = toString cfg.shadow.retentionDays;
+          };
+          serviceConfig.EnvironmentFile = lib.optional (
+            cfg.s3.environmentFile != null
+          ) cfg.s3.environmentFile;
+        };
+      }
+    );
+
+    systemd.sockets.octoflow-rs-ingest = lib.mkIf cfg.shadow.enable {
+      description = "octoflow shadow receiver socket";
+      wantedBy = [ "sockets.target" ];
+      listenStreams = [ cfg.shadow.ingestListen ];
+      socketConfig.Backlog = 4096;
     };
 
     systemd.timers.octoflow-compact = lib.mkIf (cfg.s3.bucket != null && cfg.s3.daily.enable) {
@@ -426,6 +507,22 @@ in
           extraConfig = ''
             client_max_body_size 25m;
             access_log ${cfg.webhook.accessLog} octoflow_webhook;
+          ''
+          + lib.optionalString cfg.shadow.enable ''
+            mirror /octoflow-shadow;
+            mirror_request_body on;
+          '';
+        };
+        # nginx sends a copy of each delivery here and drops the answer.
+        # It still waits for it before it takes the next request of the
+        # connection, so a shadow that hangs must be cut off soon.
+        locations."= /octoflow-shadow" = lib.mkIf cfg.shadow.enable {
+          proxyPass = "http://${cfg.shadow.ingestListen}/webhook";
+          extraConfig = ''
+            internal;
+            proxy_connect_timeout 1s;
+            proxy_send_timeout 2s;
+            proxy_read_timeout 2s;
           '';
         };
         # the dashboard page; it reads the SSE routes from its own origin
