@@ -25,14 +25,19 @@ did not pass it on. With the NixOS module, the nginx log has it:
 
 ```console
 $ journalctl -u nginx | grep 'POST /webhook' | grep -v '" 200 '
-... "POST /webhook HTTP/1.1" 499 0 "-" "GitHub-Hookshot/..." rt=10.002 len=18734211
+... "POST /webhook HTTP/1.1" 499 0 "-" "GitHub-Hookshot/..." rt=10.002 len=18734211 uct=- uht=-
 ```
 
-| Status | `rt` and `len` | Cause |
+`uct` is the time to connect to the receiver and `uht` the time until its
+reply. A `-` is a step that did not end. nginx gives 400 when GitHub
+closes during the upload, and 499 when it closes after the upload.
+
+| Status | Fields | Cause |
 |---|---|---|
-| 499 or 400 | `rt` near 10, `len` large | the upload of a large payload took longer than GitHub waits |
-| 499 or 400 | `rt` near 10, `len` small | the network between GitHub and the host |
-| 499 | `rt` near 10, and the receiver logs `Failed to publish event` | NATS did not take the publish in time |
+| 400 | `rt` near 10, `len` large | the upload of a large payload took longer than GitHub waits |
+| 400 | `rt` near 10, `len` small | the network between GitHub and the host |
+| 499 | `uct=-` | nginx did not get a connection to the receiver |
+| 499 | `uct` is a number, `uht=-` | the receiver did not reply in time; when it logs `Failed to publish event`, NATS did not take the publish |
 
 ## The Status section of the page looks wrong
 

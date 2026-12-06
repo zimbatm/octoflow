@@ -413,7 +413,8 @@ in
         limit_req_zone $binary_remote_addr zone=octoflow_req:10m rate=10r/s;
         log_format octoflow_webhook '$remote_addr - $remote_user [$time_local] "$request" '
           '$status $body_bytes_sent "$http_referer" "$http_user_agent" '
-          'rt=$request_time len=$request_length';
+          'rt=$request_time len=$request_length '
+          'uct=$upstream_connect_time uht=$upstream_header_time';
       '';
       virtualHosts.${cfg.domain} = {
         enableACME = true;
