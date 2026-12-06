@@ -19,6 +19,11 @@
 | `webhook.listen` | string | `127.0.0.1:8180` | `WEBHOOK_LISTEN_ADDR` |
 | `webhook.environmentFile` | path or null | `null` | systemd `EnvironmentFile` with `WEBHOOK_SECRET=`; without a secret the unit fails unless the file sets `WEBHOOK_ALLOW_UNSIGNED=true` |
 | `webhook.accessLog` | string | `syslog:server=unix:/dev/log` | where nginx logs `/webhook`; the line is the combined format, then `rt=` the seconds the request took, `len=` the bytes received, `uct=` the seconds to connect to the receiver and `uht=` the seconds until its reply; `-` is a step that did not end |
+| `shadow.enable` | bool | `false` | run the Rust rewrite beside the services: nginx sends it a copy of each delivery, and it serves nothing public; see [Shadow mode](../how-to/shadow-mode.md) |
+| `shadow.ingestListen` | string | `127.0.0.1:8190` | where the shadow receiver listens |
+| `shadow.serveListen` | string | `127.0.0.1:8191` | the SSE API of the shadow |
+| `shadow.s3KeyPrefix` | string or null | `github-events-rs` | where the shadow uploads its Parquet files in `s3.bucket`; `null` uploads nothing |
+| `shadow.retentionDays` | number | `30` | days that an uploaded file stays on the disk; `0` keeps all |
 | `site.title` | string | `Octoflow` | `SITE_TITLE`, the name on the landing page |
 | `site.intro` | string or null | `null` | `SITE_INTRO`, the introduction on the landing page |
 | `site.streams` | attrs of string | `{ }` | `SITE_STREAMS`: label to SSE route, the streams the landing page offers first |

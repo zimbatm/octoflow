@@ -1,0 +1,210 @@
+//! The backup: upload each packed file once, in order, then let old
+//! files go from the disk. It reads only the data directory, so a
+//! failure here never reaches the receiver.
+
+use crate::wal;
+use anyhow::{Context, Result};
+use object_store::aws::AmazonS3Builder;
+use object_store::path::Path as Key;
+use object_store::{ObjectStore, ObjectStoreExt};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+pub struct Config {
+    pub data: PathBuf,
+    pub bucket: String,
+    pub endpoint: Option<String>,
+    pub region: String,
+    pub prefix: String,
+    /// 0 keeps every file
+    pub retention_days: u64,
+}
+
+fn cursor_path(data: &Path) -> PathBuf {
+    data.join("archive.cursor")
+}
+
+/// The last sequence that is in the bucket.
+pub fn read_cursor(data: &Path) -> u64 {
+    fs::read_to_string(cursor_path(data))
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(0)
+}
+
+fn write_cursor(data: &Path, last: u64) -> Result<()> {
+    let tmp = data.join(".archive.cursor.tmp");
+    fs::write(&tmp, last.to_string())?;
+    fs::File::open(&tmp)?.sync_all()?;
+    fs::rename(&tmp, cursor_path(data))?;
+    Ok(())
+}
+
+/// `{prefix}/{YYYY}/{MM}/{DD}/{file name}`, by the day the file was packed.
+fn key(prefix: &str, path: &Path) -> Result<Key> {
+    let packed: chrono::DateTime<chrono::Utc> = fs::metadata(path)?.modified()?.into();
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .context("file name")?;
+    Ok(Key::from(format!(
+        "{prefix}/{}/{name}",
+        packed.format("%Y/%m/%d")
+    )))
+}
+
+async fn pass(cfg: &Config, store: &dyn ObjectStore) -> Result<()> {
+    let mut cursor = read_cursor(&cfg.data);
+    let files = wal::list_parquet(&cfg.data)?;
+    for (_, last, path) in &files {
+        if *last <= cursor {
+            continue;
+        }
+        let key = key(&cfg.prefix, path)?;
+        let bytes = fs::read(path)?;
+        let size = bytes.len();
+        store
+            .put(&key, bytes.into())
+            .await
+            .with_context(|| format!("upload {key}"))?;
+        write_cursor(&cfg.data, *last)?;
+        cursor = *last;
+        eprintln!("archive: {key} ({size} bytes)");
+    }
+    if cfg.retention_days > 0 {
+        let keep = Duration::from_secs(cfg.retention_days * 86400);
+        // oldest first, and stop at the first file that stays, so the
+        // files on disk are one range without a hole. The newest file
+        // stays in any case: the next start finds its sequence there.
+        for (_, last, path) in &files[..files.len().saturating_sub(1)] {
+            let age = SystemTime::now()
+                .duration_since(fs::metadata(path)?.modified()?)
+                .unwrap_or_default();
+            if *last > cursor || age <= keep {
+                break;
+            }
+            fs::remove_file(path)?;
+            eprintln!("archive: removed {}", path.display());
+        }
+    }
+    Ok(())
+}
+
+pub async fn run(cfg: Config) -> Result<()> {
+    let mut builder = AmazonS3Builder::from_env()
+        .with_bucket_name(&cfg.bucket)
+        .with_region(&cfg.region);
+    if let Some(endpoint) = &cfg.endpoint {
+        builder = builder
+            .with_endpoint(endpoint)
+            .with_allow_http(endpoint.starts_with("http://"));
+    }
+    let store = builder.build()?;
+    fs::create_dir_all(wal::parquet_dir(&cfg.data))?;
+    eprintln!(
+        "archive: bucket {}, prefix {}, after sequence {}",
+        cfg.bucket,
+        cfg.prefix,
+        read_cursor(&cfg.data)
+    );
+    let mut stop = std::pin::pin!(crate::ingest::shutdown());
+    loop {
+        if let Err(e) = pass(&cfg, &store).await {
+            eprintln!("archive: {e:#}");
+        }
+        tokio::select! {
+            _ = &mut stop => return Ok(()),
+            _ = tokio::time::sleep(Duration::from_secs(10)) => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pack;
+    use crate::wal::{rotated, sample, Writer};
+    use futures_util::TryStreamExt;
+    use object_store::memory::InMemory;
+
+    fn packed(dir: &Path, w: &mut Writer, n: u64) -> PathBuf {
+        w.append(sample(n)).unwrap();
+        let seg = rotated(w);
+        pack::pack_segment(dir, &seg).unwrap().unwrap()
+    }
+
+    fn age(path: &Path, days: u64) {
+        let then = SystemTime::now() - Duration::from_secs(days * 86400);
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(then)
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn files_are_uploaded_once_and_old_ones_leave_the_disk_in_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut w = Writer::open(dir.path()).unwrap();
+        let files: Vec<PathBuf> = (0..4).map(|n| packed(dir.path(), &mut w, n)).collect();
+        let cfg = Config {
+            data: dir.path().to_path_buf(),
+            bucket: "b".into(),
+            endpoint: None,
+            region: "auto".into(),
+            prefix: "github-events-rs".into(),
+            retention_days: 30,
+        };
+        let store = InMemory::new();
+
+        pass(&cfg, &store).await.unwrap();
+        assert_eq!(read_cursor(dir.path()), 4);
+        let keys: Vec<String> = store
+            .list(None)
+            .map_ok(|m| m.location.to_string())
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(keys.len(), 4);
+        let day = chrono::Utc::now().format("%Y/%m/%d");
+        assert!(
+            keys.contains(&format!(
+                "github-events-rs/{day}/{}",
+                wal::parquet_name(1, 1)
+            )),
+            "{keys:?}"
+        );
+        assert!(files.iter().all(|f| f.exists()), "no file is old yet");
+
+        // the first, the third and the newest are old; the second is not
+        age(&files[0], 31);
+        age(&files[2], 31);
+        age(&files[3], 31);
+        pass(&cfg, &store).await.unwrap();
+        let left: Vec<bool> = files.iter().map(|f| f.exists()).collect();
+        assert_eq!(left, vec![false, true, true, true]);
+
+        // a later file is uploaded once; the files before it are not sent again
+        let late = packed(dir.path(), &mut w, 4);
+        age(&late, 31);
+        let before = store
+            .list(None)
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap()
+            .len();
+        pass(&cfg, &store).await.unwrap();
+        assert_eq!(
+            store
+                .list(None)
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap()
+                .len(),
+            before + 1
+        );
+        assert_eq!(read_cursor(dir.path()), 5);
+    }
+}

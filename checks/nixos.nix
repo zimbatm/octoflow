@@ -3,7 +3,12 @@ pkgs.testers.runNixOSTest {
   name = "octoflow";
 
   nodes.machine =
-    { config, pkgs, ... }:
+    {
+      config,
+      lib,
+      pkgs,
+      ...
+    }:
     {
       imports = [ flake.nixosModules.default ];
       virtualisation.memorySize = 2048;
@@ -43,8 +48,18 @@ pkgs.testers.runNixOSTest {
         };
       };
 
+      # the module asks for a certificate; the test has no ACME server
+      services.nginx.virtualHosts."octoflow.test" = {
+        enableACME = lib.mkForce false;
+        forceSSL = lib.mkForce false;
+      };
+      # a segment is packed after 5 minutes; the test does not wait that long
+      systemd.services.octoflow-rs-ingest.environment.OCTOFLOW_ROTATE_SECS = "2";
+
       services.octoflow = {
         enable = true;
+        domain = "octoflow.test";
+        shadow.enable = true;
         environment = {
           NATS_STREAM_MAX_AGE = "30d";
           NATS_STREAM_COPY_MAX_AGE = "7d";
@@ -234,5 +249,92 @@ pkgs.testers.runNixOSTest {
         timeout=30,
       ).strip()
       assert out == "1", f"type/push after the 2 MiB delivery: {out} events"
+
+    def through_nginx(delivery):
+      return machine.succeed(
+        "curl -s -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1/webhook -H 'Host: octoflow.test' "
+        "-H 'Content-Type: application/json' -H 'X-GitHub-Event: pull_request' "
+        f"-H 'X-GitHub-Delivery: {delivery}' -H 'X-Hub-Signature-256: sha256={sig}' "
+        "--data-binary @/tmp/payload.json"
+      ).strip()
+
+    with subtest("nginx copies a delivery to the shadow, which stores, serves and uploads it"):
+      for unit in ["octoflow-rs-ingest", "octoflow-rs-serve", "octoflow-rs-archive", "nginx"]:
+        machine.wait_for_unit(unit + ".service")
+      machine.wait_for_open_port(80)
+      assert through_nginx("vm-shadow") == "200"
+      machine.wait_until_succeeds(
+        "curl -sf http://127.0.0.1:8190/metrics | grep -q 'octoflow_webhook_requests_total{event_type=\"pull_request\",status=\"success\"} 1'",
+        timeout=30,
+      )
+      machine.wait_until_succeeds(
+        "(timeout 3 curl -sN 'http://127.0.0.1:8191/events/pr/numtide/x/7?last=10' || true) | grep -q '\"id\":\"vm-shadow\"'",
+        timeout=30,
+      )
+      machine.wait_until_succeeds(
+        "curl -sf --aws-sigv4 aws:amz:us-east-1:s3 --user testkey:testsecret 'http://127.0.0.1:9000/octoflow?list-type=2&prefix=github-events-rs/' "
+        "| grep -q '00000000000000000001-00000000000000000001.parquet'",
+        timeout=60,
+      )
+
+    with subtest("the shadow answers /site and /status as the SSE server does"):
+      machine.succeed("curl -sf http://127.0.0.1:8191/site | jq -e '.title == \"Octoflow\" and .streams[0].label == \"numtide/x\" and .streams[0].path == \"/events/repo/111\"'")
+      machine.succeed("curl -sf http://127.0.0.1:8191/status | jq -e '.step == 60 and (.events | length) == 1440 and .events_24h == 1 and .refused_24h == 0 and .last_event != null'")
+      keys = "jq -S 'keys' | tr -d ' \\n'"
+      assert machine.succeed(f"curl -sf http://127.0.0.1:8191/status | {keys}") == machine.succeed(f"curl -sf http://127.0.0.1:8181/status | {keys}")
+
+    with subtest("a forged delivery costs the shadow no body, and a refused one is counted"):
+      code = machine.succeed(
+        "curl -s -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:8190/webhook "
+        "-H 'Content-Type: application/json' -H 'X-GitHub-Event: push' -H 'X-GitHub-Delivery: vm-forged' "
+        "-H 'X-Hub-Signature-256: sha256=00' --data-binary @/tmp/big.json"
+      ).strip()
+      assert code == "401", f"forged: {code}"
+      machine.succeed("printf 'not json' > /tmp/bad.json")
+      badsig = machine.succeed("openssl dgst -sha256 -hmac s3cret /tmp/bad.json | awk '{print $2}'").strip()
+      code = machine.succeed(
+        "curl -s -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:8190/webhook "
+        "-H 'Content-Type: application/json' -H 'X-GitHub-Event: push' -H 'X-GitHub-Delivery: vm-bad' "
+        f"-H 'X-Hub-Signature-256: sha256={badsig}' --data-binary @/tmp/bad.json"
+      ).strip()
+      assert code == "400", f"not JSON: {code}"
+      machine.wait_until_succeeds("sleep 11; curl -sf http://127.0.0.1:8191/status | jq -e '.refused_24h == 1'", timeout=40)
+
+    with subtest("a 2 MiB delivery reaches the shadow through nginx"):
+      code = machine.succeed(
+        "curl -s -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1/webhook -H 'Host: octoflow.test' "
+        "-H 'Content-Type: application/json' -H 'X-GitHub-Event: push' "
+        f"-H 'X-GitHub-Delivery: vm-big-shadow' -H 'X-Hub-Signature-256: sha256={bigsig}' "
+        "--data-binary @/tmp/big.json"
+      ).strip()
+      assert code == "200", f"big delivery through nginx: {code}"
+      machine.wait_until_succeeds(
+        "(timeout 3 curl -sN 'http://127.0.0.1:8191/events/type/push?last=5&payload=none' || true) | grep -q '\"id\":\"vm-big-shadow\"'",
+        timeout=30,
+      )
+
+    with subtest("a shadow that hangs holds a delivery for 2 seconds at most"):
+      machine.succeed("systemctl kill --signal=SIGSTOP octoflow-rs-ingest.service")
+      code = machine.succeed(
+        "curl -s -o /dev/null -w '%{http_code} %{time_total}' --max-time 10 -X POST http://127.0.0.1/webhook -H 'Host: octoflow.test' "
+        "-H 'Content-Type: application/json' -H 'X-GitHub-Event: pull_request' "
+        f"-H 'X-GitHub-Delivery: vm-shadow-hangs' -H 'X-Hub-Signature-256: sha256={sig}' "
+        "--data-binary @/tmp/payload.json"
+      ).strip().split()
+      assert code[0] == "200", f"delivery with a hanging shadow: {code}"
+      assert float(code[1]) < 4, f"the delivery took {code[1]} s"
+      machine.succeed("systemctl kill --signal=SIGCONT octoflow-rs-ingest.service")
+      machine.wait_until_succeeds(
+        "(timeout 3 curl -sN 'http://127.0.0.1:8181/events/pr/111/7?last=10' || true) | grep -q '\"id\":\"vm-shadow-hangs\"'",
+        timeout=30,
+      )
+
+    with subtest("a delivery passes while the shadow is down"):
+      machine.succeed("systemctl stop octoflow-rs-ingest.socket octoflow-rs-ingest.service")
+      assert through_nginx("vm-shadow-down") == "200"
+      machine.wait_until_succeeds(
+        "(timeout 3 curl -sN 'http://127.0.0.1:8181/events/pr/111/7?last=10' || true) | grep -q '\"id\":\"vm-shadow-down\"'",
+        timeout=30,
+      )
   '';
 }
