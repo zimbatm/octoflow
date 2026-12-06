@@ -105,7 +105,7 @@ The counts live in the KV bucket `octoflow_status`; see
 | Parameter | Meaning |
 |---|---|
 | `last=N` | replay the last N events of the route and of `type`, then new ones; default 50, maximum 1000, `0` for none; ignored when `Last-Event-ID` or `since` is sent |
-| `since=T` | replay from a time, then new ones: an RFC 3339 time (`2026-11-22T08:00:00Z`), or a duration back from now (`90m`, `36h`, `2d`); not capped; ignored when `Last-Event-ID` is sent; a bad value is a 400 |
+| `since=T` | replay from a time, then new ones: an RFC 3339 time (`2026-11-22T08:00:00Z`), or a duration back from now (`90m`, `36h`, `2d`); it starts no earlier than the last 262,144 messages of the stream; ignored when `Last-Event-ID` is sent; a bad value is a 400 |
 | `type=a,b` | read only these GitHub event types; see [Event types](#event-types) |
 | `action=x,y` | keep only these actions; a filter after delivery, so `last=N` also counts the events that it drops |
 | `payload=none` | send each event without its `payload` field; see [Payload](#payload). Any other value is a 400 |
@@ -114,7 +114,7 @@ The counts live in the KV bucket `octoflow_status`; see
 
 | Header | Meaning |
 |---|---|
-| `Last-Event-ID: <sequence>` | resume after this stream sequence; browsers send it on reconnect. Not capped: every later event of the connection's subjects follows. An id older than the stream starts at its first message |
+| `Last-Event-ID: <sequence>` | resume after this stream sequence; browsers send it on reconnect. Every later event of the connection's subjects follows, from the last 262,144 messages of the stream at the earliest. |
 
 ## Stream contents
 
@@ -133,10 +133,12 @@ JetStream.
 - `last=N` counts only messages that match the subjects of the
   connection; the stream also holds other subjects between them. The
   search looks at the last 262,144 messages of the stream, some hours
-  on a busy stream. A route with more than N events in the stream, but
-  fewer in that range, replays only those in the range. A route with
-  at most N events in the stream replays them all. Use `since` to go
-  further back.
+  on a busy stream. A route with fewer than N events in that range
+  replays only those, however many the stream has: a quiet route can
+  show no event although it has older ones. `since` and
+  `Last-Event-ID` have the same limit: a replay from further back makes
+  the server read the stream up to its end, and it stores no new event
+  meanwhile. The S3 archive has the older events.
 
 ## Where the replay starts
 
