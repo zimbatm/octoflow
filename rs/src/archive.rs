@@ -2,7 +2,7 @@
 //! files go from the disk. It reads only the data directory, so a
 //! failure here never reaches the receiver.
 
-use crate::wal;
+use crate::{metrics, wal};
 use anyhow::{Context, Result};
 use object_store::aws::AmazonS3Builder;
 use object_store::path::Path as Key;
@@ -19,6 +19,7 @@ pub struct Config {
     pub prefix: String,
     /// 0 keeps every file
     pub retention_days: u64,
+    pub metrics_listen: String,
 }
 
 fn cursor_path(data: &Path) -> PathBuf {
@@ -69,6 +70,8 @@ async fn pass(cfg: &Config, store: &dyn ObjectStore) -> Result<()> {
             .await
             .with_context(|| format!("upload {key}"))?;
         write_cursor(&cfg.data, *last)?;
+        metrics::inc("octoflow_archive_files_uploaded_total", &[]);
+        metrics::add("octoflow_archive_bytes_uploaded_total", &[], size as f64);
         cursor = *last;
         eprintln!("archive: {key} ({size} bytes)");
     }
@@ -85,6 +88,7 @@ async fn pass(cfg: &Config, store: &dyn ObjectStore) -> Result<()> {
                 break;
             }
             fs::remove_file(path)?;
+            metrics::inc("octoflow_archive_files_removed_total", &[]);
             eprintln!("archive: removed {}", path.display());
         }
     }
@@ -108,9 +112,24 @@ pub async fn run(cfg: Config) -> Result<()> {
         cfg.prefix,
         read_cursor(&cfg.data)
     );
+    let data = cfg.data.clone();
+    metrics::collect(move || {
+        let waiting = wal::list_parquet(&data).map_or(0, |files| {
+            let cursor = read_cursor(&data);
+            files.iter().filter(|f| f.1 > cursor).count()
+        });
+        metrics::set(
+            "octoflow_archive_cursor_sequence",
+            &[],
+            read_cursor(&data) as f64,
+        );
+        metrics::set("octoflow_archive_files_waiting", &[], waiting as f64);
+    });
+    metrics::serve(cfg.metrics_listen.clone()).await?;
     let mut stop = std::pin::pin!(crate::ingest::shutdown());
     loop {
         if let Err(e) = pass(&cfg, &store).await {
+            metrics::inc("octoflow_archive_failures_total", &[]);
             eprintln!("archive: {e:#}");
         }
         tokio::select! {
@@ -156,6 +175,7 @@ mod tests {
             region: "auto".into(),
             prefix: "github-events-rs".into(),
             retention_days: 30,
+            metrics_listen: String::new(),
         };
         let store = InMemory::new();
 

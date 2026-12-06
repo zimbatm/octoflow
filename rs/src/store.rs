@@ -223,6 +223,8 @@ pub struct Stats {
     pub first_ts: Option<i64>,
     pub last_ts: Option<i64>,
     pub head: u64,
+    pub files: usize,
+    pub segments: usize,
 }
 
 /// The segment that the read side follows.
@@ -462,6 +464,8 @@ impl Store {
             first_ts: inner.entries.first().map(|e| e.ts),
             last_ts: inner.entries.last().map(|e| e.ts),
             head: inner.head(),
+            files: inner.parquet.len(),
+            segments: inner.segments.len(),
         }
     }
 

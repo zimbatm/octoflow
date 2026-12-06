@@ -1,6 +1,7 @@
 mod archive;
 mod event;
 mod ingest;
+mod metrics;
 mod pack;
 mod sse;
 mod store;
@@ -244,6 +245,8 @@ fn main() -> Result<()> {
             .enable_all()
             .build()
     };
+    // /metrics apart from the public routes, as the Go services have it
+    let metrics_listen = std::env::var("METRICS_LISTEN_ADDR").unwrap_or_default();
     match Cli::parse().command {
         Command::Ingest {
             data_dir,
@@ -263,12 +266,15 @@ fn main() -> Result<()> {
                     .map(str::to_string)
                     .collect(),
                 max_payload: 25 << 20,
+                metrics_listen,
                 rotate_bytes,
                 rotate_secs,
             };
             runtime()?.block_on(ingest::run(cfg))
         }
-        Command::Serve { data_dir, listen } => runtime()?.block_on(sse::run(&data_dir, &listen)),
+        Command::Serve { data_dir, listen } => {
+            runtime()?.block_on(sse::run(&data_dir, &listen, metrics_listen))
+        }
         Command::Archive {
             data_dir,
             bucket,
@@ -278,6 +284,7 @@ fn main() -> Result<()> {
             retention_days,
         } => {
             let cfg = archive::Config {
+                metrics_listen,
                 data: data_dir,
                 bucket,
                 endpoint,

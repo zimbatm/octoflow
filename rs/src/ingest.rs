@@ -2,7 +2,7 @@
 //! Packing runs behind it and never holds a request.
 
 use crate::event::{extract, Event};
-use crate::{pack, wal};
+use crate::{metrics, pack, wal};
 use anyhow::{Context, Result};
 
 use axum::extract::{Request, State};
@@ -12,7 +12,6 @@ use axum::routing::{get, post};
 use axum::Router;
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
-use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
@@ -26,13 +25,14 @@ pub struct Config {
     pub max_payload: usize,
     pub rotate_bytes: u64,
     pub rotate_secs: u64,
+    /// where /metrics is served apart from the receiver; empty for nowhere
+    pub metrics_listen: String,
 }
 
 struct Ingest {
     cfg: Config,
     wal: Mutex<wal::Writer>,
     pack: Mutex<mpsc::Sender<PathBuf>>,
-    counts: Mutex<BTreeMap<(String, &'static str), u64>>,
 }
 
 type Outcome = (&'static str, StatusCode, &'static str);
@@ -72,10 +72,20 @@ fn refused(status: &str) -> bool {
     )
 }
 
+/// What a verified request says about itself, for the metrics. Empty
+/// until the signature passed, so a scanner cannot create series.
+#[derive(Default)]
+struct Seen {
+    event_type: String,
+    organization: String,
+    size: usize,
+}
+
 async fn webhook(State(s): State<Arc<Ingest>>, request: Request) -> Response {
+    let started = std::time::Instant::now();
     let (parts, body) = request.into_parts();
     let headers = parts.headers;
-    let mut event_type = String::new();
+    let mut seen = Seen::default();
     let (status, code, message) = match s.before_body(&headers) {
         Some(early) => early,
         // up to 25 MiB are read only for a request that can still pass
@@ -89,13 +99,13 @@ async fn webhook(State(s): State<Arc<Ingest>>, request: Request) -> Response {
                 let (s2, h2) = (s.clone(), headers.clone());
                 // the append waits for the disk; it must not hold a worker
                 tokio::task::spawn_blocking(move || {
-                    let mut event_type = String::new();
-                    let outcome = s2.receive(&h2, &body, &mut event_type);
-                    (outcome, event_type)
+                    let mut seen = Seen::default();
+                    let outcome = s2.receive(&h2, &body, &mut seen);
+                    (outcome, seen)
                 })
                 .await
-                .map(|(outcome, t)| {
-                    event_type = t;
+                .map(|(outcome, s)| {
+                    seen = s;
                     outcome
                 })
                 .unwrap_or((
@@ -106,11 +116,29 @@ async fn webhook(State(s): State<Arc<Ingest>>, request: Request) -> Response {
             }
         },
     };
-    *s.counts
-        .lock()
-        .unwrap()
-        .entry((event_type, status))
-        .or_default() += 1;
+    let event = [("event_type", seen.event_type.as_str())];
+    metrics::inc(
+        "octoflow_webhook_requests_total",
+        &[
+            event[0],
+            ("organization", &seen.organization),
+            ("status", status),
+        ],
+    );
+    metrics::observe(
+        "octoflow_webhook_request_duration_seconds",
+        &event,
+        metrics::SECONDS,
+        started.elapsed().as_secs_f64(),
+    );
+    if status == "success" {
+        metrics::observe(
+            "octoflow_webhook_payload_size_bytes",
+            &event,
+            metrics::BYTES,
+            seen.size as f64,
+        );
+    }
     if refused(status) {
         s.note_refused(status);
     }
@@ -160,7 +188,7 @@ impl Ingest {
 
     /// The event type is set only once the request is verified, so a
     /// scanner cannot create metric series.
-    fn receive(&self, h: &HeaderMap, body: &[u8], event_type: &mut String) -> Outcome {
+    fn receive(&self, h: &HeaderMap, body: &[u8], seen: &mut Seen) -> Outcome {
         let (delivery, event) = (head(h, "x-github-delivery"), head(h, "x-github-event"));
         if !self.cfg.secret.is_empty()
             && !signature_ok(&self.cfg.secret, body, head(h, "x-hub-signature-256"))
@@ -172,7 +200,7 @@ impl Ingest {
             );
         }
         let Ok(fields) = extract(event, body) else {
-            *event_type = event.to_string();
+            seen.event_type = event.to_string();
             return (
                 "invalid_payload",
                 StatusCode::BAD_REQUEST,
@@ -188,7 +216,9 @@ impl Ingest {
                 "Organization not allowed",
             );
         }
-        *event_type = event.to_string();
+        seen.event_type = event.to_string();
+        seen.organization = fields.organization.clone();
+        seen.size = body.len();
         if event == "ping" {
             return ("success_ping", StatusCode::OK, "pong");
         }
@@ -242,19 +272,8 @@ impl Ingest {
     }
 }
 
-async fn metrics(State(s): State<Arc<Ingest>>) -> String {
-    let mut out = String::from("# TYPE octoflow_webhook_requests_total counter\n");
-    for ((event, status), n) in s.counts.lock().unwrap().iter() {
-        out.push_str(&format!(
-            "octoflow_webhook_requests_total{{event_type=\"{event}\",status=\"{status}\"}} {n}\n"
-        ));
-    }
-    let wal = s.wal.lock().unwrap();
-    out.push_str(&format!(
-        "# TYPE octoflow_wal_next_sequence gauge\noctoflow_wal_next_sequence {}\n",
-        wal.next_seq
-    ));
-    out
+async fn metrics_text() -> String {
+    metrics::render()
 }
 
 /// The socket that systemd passes, or a new one on `listen`.
@@ -306,9 +325,13 @@ pub async fn run(cfg: Config) -> Result<()> {
                 // read side take the files as one rising sequence
                 loop {
                     match pack::pack_segment(&data, &segment) {
-                        Ok(Some(path)) => eprintln!("pack: {}", path.display()),
+                        Ok(Some(path)) => {
+                            metrics::inc("octoflow_pack_files_total", &[]);
+                            eprintln!("pack: {}", path.display());
+                        }
                         Ok(None) => {}
                         Err(e) => {
+                            metrics::inc("octoflow_pack_failures_total", &[]);
                             eprintln!("pack: {}: {e:#}", segment.display());
                             std::thread::sleep(Duration::from_secs(5));
                             continue;
@@ -324,8 +347,14 @@ pub async fn run(cfg: Config) -> Result<()> {
         cfg,
         wal: Mutex::new(writer),
         pack: Mutex::new(tx),
-        counts: Mutex::default(),
     });
+
+    let gauge = state.clone();
+    metrics::collect(move || {
+        let next = gauge.wal.lock().unwrap().next_seq;
+        metrics::set("octoflow_wal_next_sequence", &[], next as f64);
+    });
+    metrics::serve(state.cfg.metrics_listen.clone()).await?;
 
     let timer = state.clone();
     std::thread::Builder::new()
@@ -346,7 +375,7 @@ pub async fn run(cfg: Config) -> Result<()> {
 
     let app = Router::new()
         .route("/webhook", post(webhook))
-        .route("/metrics", get(metrics))
+        .route("/metrics", get(metrics_text))
         .route(
             "/health",
             get(|| async { json(StatusCode::OK, r#"{"status":"healthy"}"#.into()) }),
