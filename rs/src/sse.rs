@@ -2,6 +2,7 @@
 
 use crate::event::{rfc3339, to_json};
 use crate::ingest::{listener, shutdown};
+use crate::metrics;
 use crate::store::{Filter, Msg, Store, Thread};
 use anyhow::Result;
 use axum::extract::{Path, Query, State};
@@ -207,7 +208,20 @@ async fn stream(
         if tx.send(Ok(first)).await.is_err() {
             return;
         }
-        let frame = |seq: u64, json: String| Ok(Frame::default().id(seq.to_string()).data(json));
+        // the route as the Go server labels it: the kind, not the id
+        let route = match name.split('-').next() {
+            Some("org") => "org",
+            Some("repo") => "repo",
+            Some("user") => "user",
+            Some("pr") => "pr",
+            Some("issue") => "issue",
+            Some("type") => "type",
+            _ => "all",
+        };
+        let frame = |seq: u64, json: String| {
+            metrics::inc("octoflow_sse_events_sent_total", &[("route", route)]);
+            Ok(Frame::default().id(seq.to_string()).data(json))
+        };
         let wanted = |ts: i64, action: &str| {
             not_before.is_none_or(|t| ts >= t)
                 && (actions.is_empty() || actions.iter().any(|a| a == action))
@@ -229,6 +243,7 @@ async fn stream(
                     // the client comes back after its last id; going on
                     // would pass over the events that could not be read
                     Ok(Err(e)) => {
+                        metrics::inc("octoflow_sse_replay_failures_total", &[]);
                         eprintln!("serve: replay: {e:#}");
                         let end = Frame::default()
                             .event("error")
@@ -549,7 +564,7 @@ fn site_body(title: &str, intro: &str, streams: &str) -> Result<String> {
     Ok(body.to_string())
 }
 
-pub async fn run(data: &std::path::Path, listen: &str) -> Result<()> {
+pub async fn run(data: &std::path::Path, listen: &str, metrics_listen: String) -> Result<()> {
     let env = |name: &str| std::env::var(name).unwrap_or_default();
     let title = Some(env("SITE_TITLE"))
         .filter(|t| !t.is_empty())
@@ -561,6 +576,24 @@ pub async fn run(data: &std::path::Path, listen: &str) -> Result<()> {
         site: site_body(&title, &env("SITE_INTRO"), &env("SITE_STREAMS"))?,
         status: Mutex::new(None),
     });
+    let gauges = api.clone();
+    metrics::collect(move || {
+        let s = gauges.store.stats();
+        let clients = gauges.clients.load(Ordering::Relaxed);
+        metrics::set("octoflow_sse_clients", &[], clients as f64);
+        metrics::set("octoflow_stream_messages", &[], s.events as f64);
+        metrics::set("octoflow_store_files", &[], s.files as f64);
+        metrics::set("octoflow_store_segments", &[], s.segments as f64);
+        for (name, ts) in [
+            ("octoflow_stream_first_event_timestamp_seconds", s.first_ts),
+            ("octoflow_stream_last_event_timestamp_seconds", s.last_ts),
+        ] {
+            if let Some(ts) = ts {
+                metrics::set(name, &[], ts as f64 / 1000.0);
+            }
+        }
+    });
+    metrics::serve(metrics_listen).await?;
     let app = Router::new()
         .route("/events", get(all))
         .route("/events/org/{org}", get(org))

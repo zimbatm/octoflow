@@ -20,6 +20,9 @@ pkgs.testers.runNixOSTest {
             builtins.attrNames config.services.octoflow.metricsTargets == [
               "dispatcher"
               "nats"
+              "rs-archive"
+              "rs-ingest"
+              "rs-serve"
               "s3"
               "sse"
               "webhook"
@@ -264,7 +267,7 @@ pkgs.testers.runNixOSTest {
       machine.wait_for_open_port(80)
       assert through_nginx("vm-shadow") == "200"
       machine.wait_until_succeeds(
-        "curl -sf http://127.0.0.1:8190/metrics | grep -q 'octoflow_webhook_requests_total{event_type=\"pull_request\",status=\"success\"} 1'",
+        "curl -sf http://127.0.0.1:8190/metrics | grep -q 'octoflow_webhook_requests_total{event_type=\"pull_request\",organization=\"numtide\",status=\"success\"} 1'",
         timeout=30,
       )
       machine.wait_until_succeeds(
@@ -276,6 +279,16 @@ pkgs.testers.runNixOSTest {
         "| grep -q '00000000000000000001-00000000000000000001.parquet'",
         timeout=60,
       )
+
+    with subtest("each shadow unit has the metrics that the services have"):
+      machine.succeed("curl -sf http://127.0.0.1:9190/metrics | grep -q 'octoflow_webhook_requests_total{event_type=\"pull_request\",organization=\"numtide\",status=\"success\"} 1'")
+      for name in ["octoflow_webhook_request_duration_seconds_count", "octoflow_webhook_payload_size_bytes_count", "octoflow_wal_next_sequence 2", "octoflow_pack_files_total 1"]:
+        machine.succeed(f"curl -sf http://127.0.0.1:9190/metrics | grep -q '^{name}'")
+      for name in ["octoflow_sse_clients 0", "octoflow_stream_messages 1", "octoflow_stream_last_event_timestamp_seconds", "octoflow_store_files 1", "octoflow_sse_events_sent_total{route=\"pr\"} [1-9]"]:
+        machine.succeed(f"curl -sf http://127.0.0.1:9191/metrics | grep -q '^{name}'")
+      for name in ["octoflow_archive_files_uploaded_total 1", "octoflow_archive_cursor_sequence 1", "octoflow_archive_files_waiting 0"]:
+        machine.succeed(f"curl -sf http://127.0.0.1:9192/metrics | grep -q '^{name}'")
+      machine.succeed("curl -sf http://127.0.0.1:9191/healthz")
 
     with subtest("the shadow answers /site and /status as the SSE server does"):
       machine.succeed("curl -sf http://127.0.0.1:8191/site | jq -e '.title == \"Octoflow\" and .streams[0].label == \"numtide/x\" and .streams[0].path == \"/events/repo/111\"'")

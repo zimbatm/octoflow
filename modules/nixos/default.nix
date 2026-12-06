@@ -143,6 +143,9 @@ in
         s3 = "127.0.0.1:9183";
         public-ingest = "127.0.0.1:9184";
         nats = "127.0.0.1:9185";
+        rs-ingest = "127.0.0.1:9190";
+        rs-serve = "127.0.0.1:9191";
+        rs-archive = "127.0.0.1:9192";
       };
       description = "Prometheus /metrics address per service; an empty string disables it. `nats` is prometheus-nats-exporter in front of the local server's monitoring port.";
     };
@@ -313,6 +316,9 @@ in
         s3 = cfg.s3.bucket != null;
         public-ingest = cfg.publicIngest.repos != [ ];
         nats = cfg.nats.enable;
+        rs-ingest = cfg.shadow.enable;
+        rs-serve = cfg.shadow.enable;
+        rs-archive = cfg.shadow.enable && cfg.s3.bucket != null && cfg.shadow.s3KeyPrefix != null;
       }
       .${unit} or true
     ) cfg.metricsListen;
@@ -442,6 +448,7 @@ in
         octoflow-rs-ingest = shadowUnit "octoflow shadow receiver" "ingest" {
           requires = [ "octoflow-rs-ingest.socket" ];
           environment.WEBHOOK_LISTEN_ADDR = cfg.shadow.ingestListen;
+          environment.METRICS_LISTEN_ADDR = cfg.metricsListen.rs-ingest or "";
           serviceConfig.EnvironmentFile = lib.optional (
             cfg.webhook.environmentFile != null
           ) cfg.webhook.environmentFile;
@@ -450,6 +457,7 @@ in
           after = [ "octoflow-rs-ingest.service" ];
           environment = siteEnvironment // {
             SSE_LISTEN_ADDR = cfg.shadow.serveListen;
+            METRICS_LISTEN_ADDR = cfg.metricsListen.rs-serve or "";
           };
         };
       }
@@ -463,6 +471,7 @@ in
           environment = s3Environment // {
             S3_KEY_PREFIX = cfg.shadow.s3KeyPrefix;
             OCTOFLOW_RETENTION_DAYS = toString cfg.shadow.retentionDays;
+            METRICS_LISTEN_ADDR = cfg.metricsListen.rs-archive or "";
           };
           serviceConfig.EnvironmentFile = lib.optional (
             cfg.s3.environmentFile != null

@@ -22,15 +22,28 @@ and 2 seconds to answer.
 
 ## Compare
 
-Deliveries that the shadow stored, by type:
+The shadow units export the metrics of the services under the same
+names, each on its own address in `metricsListen`:
 
-```console
-$ curl -s http://127.0.0.1:8190/metrics
-octoflow_webhook_requests_total{event_type="check_run",status="success"} 1042
+| Unit | Address | Same names as | Its own |
+|---|---|---|---|
+| `octoflow-rs-ingest` | `rs-ingest`, `127.0.0.1:9190` | `octoflow_webhook_requests_total`, `octoflow_webhook_request_duration_seconds`, `octoflow_webhook_payload_size_bytes` | `octoflow_wal_next_sequence`, `octoflow_pack_files_total`, `octoflow_pack_failures_total` |
+| `octoflow-rs-serve` | `rs-serve`, `127.0.0.1:9191` | `octoflow_sse_clients`, `octoflow_sse_events_sent_total`, `octoflow_stream_messages`, `octoflow_stream_first_event_timestamp_seconds`, `octoflow_stream_last_event_timestamp_seconds` | `octoflow_store_files`, `octoflow_store_segments`, `octoflow_sse_replay_failures_total` |
+| `octoflow-rs-archive` | `rs-archive`, `127.0.0.1:9192` | | `octoflow_archive_files_uploaded_total`, `octoflow_archive_bytes_uploaded_total`, `octoflow_archive_failures_total`, `octoflow_archive_files_removed_total`, `octoflow_archive_cursor_sequence`, `octoflow_archive_files_waiting` |
+
+They are in `metricsTargets`, so a scrape of every target gets them.
+One query then shows both by the label of the scrape, for example the
+deliveries stored per minute:
+
+```promql
+sum by (job) (rate(octoflow_webhook_requests_total{status="success"}[5m])) * 60
 ```
 
-Compare with `octoflow_webhook_requests_total` of the receiver for the
-same period. The same route on both servers:
+A rule that sums one of these names without that label counts each
+delivery twice while the shadow runs: give it the job of the service.
+
+The status `store_error` of the shadow is `publish_error` in the
+services. The same route on both servers:
 
 ```console
 $ curl -sN 'http://127.0.0.1:8181/events/repo/NixOS/nixpkgs?last=5&payload=none'
