@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -133,11 +134,26 @@ func serve(h *Handler, w http.ResponseWriter, r *http.Request, streamID string, 
 		return
 	}
 	var filter *events.EventFilter
-	if actions := q.Get("action"); actions != "" {
-		filter = &events.EventFilter{Actions: strings.Split(actions, ",")}
+	actions, refs := q.Get("action"), q.Get("ref")
+	if actions != "" || refs != "" {
+		filter = &events.EventFilter{}
+		if actions != "" {
+			filter.Actions = strings.Split(actions, ",")
+		}
+		if refs != "" {
+			if !refList.MatchString(refs) {
+				http.Error(w, "ref: want branch names or full refs, separated by commas", http.StatusBadRequest)
+				return
+			}
+			filter.Refs = strings.Split(refs, ",")
+		}
 	}
 	h.Stream(w, r, streamID, subjects, filter)
 }
+
+// refList is the shape of ?ref=: names as git allows them in a ref, so
+// that a value cannot be anything else than a name.
+var refList = regexp.MustCompile(`^[A-Za-z0-9._/+-]+(,[A-Za-z0-9._/+-]+)*$`)
 
 // maxTypes bounds the subjects of one consumer; GitHub has fewer event types.
 const maxTypes = 100

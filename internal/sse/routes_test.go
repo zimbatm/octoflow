@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -269,6 +270,42 @@ func TestActionFiltersAfterTheReplayCount(t *testing.T) {
 	if want := "d8"; strings.Join(ids(got), " ") != want {
 		t.Errorf("closed among the last 2 issues = %v, want %s", ids(got), want)
 	}
+}
+
+func TestRefFilter(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	for id, payload := range map[string]string{
+		"r1": `{"ref":"refs/heads/nixos-unstable","after":"abc"}`,
+		"r2": `{"ref":"refs/heads/master"}`,
+		"r3": `{"ref":"refs/tags/nixos-unstable"}`,
+	} {
+		ev := &events.GitHubEvent{ID: id, Event: "push", OrganizationID: "1", Payload: json.RawMessage(payload)}
+		if _, err := f.pub.Publish(ctx, ev); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// a create event carries the short name
+	ev := &events.GitHubEvent{ID: "r4", Event: "create", OrganizationID: "1", Payload: json.RawMessage(`{"ref":"nixos-unstable","ref_type":"branch"}`)}
+	if _, err := f.pub.Publish(ctx, ev); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := f.read("/events/org/1?last=100&ref=nixos-unstable", "", 2)
+	if want := "r1 r4"; strings.Join(sorted(ids(got)), " ") != want {
+		t.Errorf("ref=nixos-unstable = %v, want %s: a branch name is not a tag, and events without a ref do not match", ids(got), want)
+	}
+	got, _ = f.read("/events/org/1?last=100&type=push&ref=refs/tags/nixos-unstable,master&payload=none", "", 2)
+	if want := "r2 r3"; strings.Join(sorted(ids(got)), " ") != want {
+		t.Errorf("a full ref and a branch, without payload = %v, want %s", ids(got), want)
+	}
+	if _, code := f.read("/events/org/1?ref=a%20b", "", 0); code != http.StatusBadRequest {
+		t.Errorf("ref with a space: status %d, want 400", code)
+	}
+}
+
+func sorted(s []string) []string {
+	slices.Sort(s)
+	return s
 }
 
 func TestSelectTypes(t *testing.T) {

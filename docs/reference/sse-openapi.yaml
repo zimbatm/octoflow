@@ -27,6 +27,7 @@ paths:
         - $ref: '#/components/parameters/Since'
         - $ref: '#/components/parameters/Type'
         - $ref: '#/components/parameters/Action'
+        - $ref: '#/components/parameters/Ref'
         - $ref: '#/components/parameters/Payload'
         - $ref: '#/components/parameters/LastEventID'
       responses:
@@ -45,6 +46,7 @@ paths:
         - $ref: '#/components/parameters/Since'
         - $ref: '#/components/parameters/Type'
         - $ref: '#/components/parameters/Action'
+        - $ref: '#/components/parameters/Ref'
         - $ref: '#/components/parameters/Payload'
         - $ref: '#/components/parameters/LastEventID'
       responses:
@@ -67,6 +69,7 @@ paths:
         - $ref: '#/components/parameters/Since'
         - $ref: '#/components/parameters/Type'
         - $ref: '#/components/parameters/Action'
+        - $ref: '#/components/parameters/Ref'
         - $ref: '#/components/parameters/Payload'
         - $ref: '#/components/parameters/LastEventID'
       responses:
@@ -89,6 +92,7 @@ paths:
         - $ref: '#/components/parameters/Since'
         - $ref: '#/components/parameters/Type'
         - $ref: '#/components/parameters/Action'
+        - $ref: '#/components/parameters/Ref'
         - $ref: '#/components/parameters/Payload'
         - $ref: '#/components/parameters/LastEventID'
       responses:
@@ -121,6 +125,7 @@ paths:
         - $ref: '#/components/parameters/Last'
         - $ref: '#/components/parameters/Type'
         - $ref: '#/components/parameters/Action'
+        - $ref: '#/components/parameters/Ref'
         - $ref: '#/components/parameters/LastEventID'
       responses:
         '200':
@@ -148,6 +153,7 @@ paths:
         - $ref: '#/components/parameters/Since'
         - $ref: '#/components/parameters/Type'
         - $ref: '#/components/parameters/Action'
+        - $ref: '#/components/parameters/Ref'
         - $ref: '#/components/parameters/Payload'
         - $ref: '#/components/parameters/LastEventID'
       responses:
@@ -170,6 +176,7 @@ paths:
         - $ref: '#/components/parameters/Last'
         - $ref: '#/components/parameters/Type'
         - $ref: '#/components/parameters/Action'
+        - $ref: '#/components/parameters/Ref'
         - $ref: '#/components/parameters/LastEventID'
       responses:
         '200':
@@ -190,6 +197,7 @@ paths:
         - $ref: '#/components/parameters/Since'
         - $ref: '#/components/parameters/Type'
         - $ref: '#/components/parameters/Action'
+        - $ref: '#/components/parameters/Ref'
         - $ref: '#/components/parameters/Payload'
         - $ref: '#/components/parameters/LastEventID'
       responses:
@@ -212,6 +220,7 @@ paths:
         - $ref: '#/components/parameters/Last'
         - $ref: '#/components/parameters/Type'
         - $ref: '#/components/parameters/Action'
+        - $ref: '#/components/parameters/Ref'
         - $ref: '#/components/parameters/LastEventID'
       responses:
         '200':
@@ -237,6 +246,7 @@ paths:
         - $ref: '#/components/parameters/Since'
         - $ref: '#/components/parameters/Type'
         - $ref: '#/components/parameters/Action'
+        - $ref: '#/components/parameters/Ref'
         - $ref: '#/components/parameters/Payload'
         - $ref: '#/components/parameters/LastEventID'
       responses:
@@ -394,6 +404,16 @@ components:
       schema:
         type: string
         example: "opened,closed"
+    Ref:
+      name: ref
+      in: query
+      description: |
+        Comma-separated git refs to keep: a branch name, or a full ref
+        such as `refs/tags/26.11`. Only `push`, `create` and `delete`
+        events have a ref. A filter after delivery, as `action` is.
+      schema:
+        type: string
+        example: "nixos-unstable,nixos-26.11"
     Payload:
       name: payload
       in: query

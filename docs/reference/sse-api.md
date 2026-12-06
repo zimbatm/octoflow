@@ -108,6 +108,7 @@ The counts live in the KV bucket `octoflow_status`; see
 | `since=T` | replay from a time, then new ones: an RFC 3339 time (`2026-11-22T08:00:00Z`), or a duration back from now (`90m`, `36h`, `2d`); it starts no earlier than the last 262,144 messages of the stream; ignored when `Last-Event-ID` is sent; a bad value is a 400 |
 | `type=a,b` | read only these GitHub event types; see [Event types](#event-types) |
 | `action=x,y` | keep only these actions; a filter after delivery, so `last=N` also counts the events that it drops |
+| `ref=a,b` | keep only the events of these git refs: a branch name such as `nixos-unstable`, or a full ref such as `refs/tags/26.11`. Only `push`, `create` and `delete` events have a ref. A filter after delivery, as `action` is |
 | `payload=none` | send each event without its `payload` field; see [Payload](#payload). Any other value is a 400 |
 
 ## Headers
