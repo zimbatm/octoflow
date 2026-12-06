@@ -225,12 +225,24 @@ func (h *Handler) subscribe(ctx context.Context, subjects []string, lastEventID 
 		InactiveThreshold: time.Minute,
 	}
 
-	// a start sequence or time costs no search, so neither has a cap. The
-	// server moves a start before the first message to the first message.
+	// a consumer reads every message from its start to the end of the
+	// stream, and the stream takes no publish meanwhile. So no replay
+	// starts before the replay depth, whatever the client asks for.
 	if seq, err := strconv.ParseUint(lastEventID, 10, 64); err == nil && seq < math.MaxUint64 {
+		floor, _, err := h.replayFloor()
+		if err != nil {
+			return nil, err
+		}
 		cc.DeliverPolicy = nats.DeliverByStartSequencePolicy
-		cc.OptStartSeq = seq + 1
+		cc.OptStartSeq = max(seq+1, floor)
 	} else if !since.IsZero() {
+		_, floorTime, err := h.replayFloor()
+		if err != nil {
+			return nil, err
+		}
+		if since.Before(floorTime) {
+			since = floorTime
+		}
 		cc.DeliverPolicy = nats.DeliverByStartTimePolicy
 		cc.OptStartTime = &since
 	} else if lastCount > 0 {
@@ -276,6 +288,25 @@ func parseSince(s string, now time.Time) (time.Time, error) {
 		return time.Time{}, fmt.Errorf("since: %q is not an RFC 3339 time, nor a duration such as 90m or 2d", s)
 	}
 	return now.Add(-d), nil
+}
+
+// replayFloor is the oldest sequence that a replay may start at, and the
+// time the stream stored it. Both are zero while the stream is shorter
+// than the replay depth.
+func (h *Handler) replayFloor() (uint64, time.Time, error) {
+	si, err := h.js.StreamInfo(h.stream)
+	if err != nil {
+		return 0, time.Time{}, fmt.Errorf("failed to get stream info: %w", err)
+	}
+	if si.State.Msgs == 0 || si.State.LastSeq-si.State.FirstSeq < replayDepth {
+		return 0, time.Time{}, nil
+	}
+	floor := si.State.LastSeq - replayDepth + 1
+	msg, err := h.js.GetMsg(h.stream, floor)
+	if err != nil {
+		return 0, time.Time{}, fmt.Errorf("failed to read message %d: %w", floor, err)
+	}
+	return floor, msg.Time, nil
 }
 
 // deleteConsumer is best effort: InactiveThreshold removes what it misses.
@@ -332,15 +363,21 @@ var replayDepth uint64 = 1 << 18
 
 // searchStart finds the last n matches in windows that grow back from
 // the end, then by binary search on NumPending in the window that holds
-// them. A route with more than n matches in the stream, but fewer in the
-// last replayDepth messages, starts at that depth with fewer than n.
+// them. A route with fewer than n matches in the last replayDepth messages
+// starts at that depth with fewer than n, however many the stream has.
 func (h *Handler) searchStart(ctx context.Context, subjects []string, n int, first, last uint64) (uint64, error) {
 	total, err := h.pendingFrom(subjects, first)
 	if err != nil {
 		return 0, err
 	}
 	if total <= uint64(n) {
-		return first, nil
+		// all of them, but not from the first message: a consumer that
+		// starts there reads the whole stream to deliver these few, and
+		// the stream takes no publish meanwhile
+		if last-first < replayDepth {
+			return first, nil
+		}
+		return last - replayDepth + 1, nil
 	}
 	lo := first
 	for w := max(uint64(n)*4, 1024); ; w *= 4 {

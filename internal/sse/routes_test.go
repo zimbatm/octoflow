@@ -181,10 +181,21 @@ func TestReplaySearchStaysNearTheEndOfTheStream(t *testing.T) {
 	if want := "q4"; strings.Join(ids(got), " ") != want {
 		t.Errorf("org 3 last 2 = %v, want %s: the search must not count from the middle of the stream", ids(got), want)
 	}
-	// a route with no more than N events in the stream gets them all
-	got, _ = f.read("/events/org/3?last=4", "", 4)
-	if want := "q1 q2 q3 q4"; strings.Join(ids(got), " ") != want {
+	// a route with no more than N events in the stream gets those in the
+	// last 8 messages too: a consumer from the first message would read
+	// the whole stream for them
+	got, _ = f.read("/events/org/3?last=4", "", 1)
+	if want := "q4"; strings.Join(ids(got), " ") != want {
 		t.Errorf("org 3 last 4 = %v, want %s", ids(got), want)
+	}
+	// since= and Last-Event-ID start no earlier than the window either
+	got, _ = f.read("/events/org/3?since=2000-01-01T00:00:00Z", "", 1)
+	if want := "q4"; strings.Join(ids(got), " ") != want {
+		t.Errorf("org 3 since 2000 = %v, want %s", ids(got), want)
+	}
+	got, _ = f.read("/events/org/3", "1", 1)
+	if want := "q4"; strings.Join(ids(got), " ") != want {
+		t.Errorf("org 3 after sequence 1 = %v, want %s", ids(got), want)
 	}
 	// a busy route finds its N inside the window
 	got, _ = f.read("/events/org/1?last=3", "", 3)
