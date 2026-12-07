@@ -53,6 +53,9 @@ let
     UMask = "0077";
   };
 
+  shadowDaily =
+    cfg.shadow.enable && cfg.s3.bucket != null && cfg.s3.daily.enable && cfg.shadow.s3KeyPrefix != null;
+
   siteEnvironment = {
     SITE_TITLE = cfg.site.title;
     SITE_STREAMS = lib.concatStringsSep "," (
@@ -478,6 +481,24 @@ in
           ) cfg.s3.environmentFile;
         };
       }
+      // lib.optionalAttrs shadowDaily {
+        # the daily file of the shadow, from its packed files on the disk;
+        # a run that failed waits for the next timer
+        octoflow-rs-compact = shadowUnit "octoflow shadow daily Parquet file" "compact" {
+          wantedBy = lib.mkForce [ ];
+          wants = [ "network-online.target" ];
+          after = [ "network-online.target" ];
+          environment = s3Environment // {
+            S3_KEY_PREFIX = cfg.shadow.s3KeyPrefix;
+            S3_DAILY_PREFIX = "${cfg.shadow.s3KeyPrefix}-daily";
+          };
+          serviceConfig = {
+            Type = "oneshot";
+            Restart = "no";
+            EnvironmentFile = lib.optional (cfg.s3.environmentFile != null) cfg.s3.environmentFile;
+          };
+        };
+      }
     );
 
     systemd.sockets.octoflow-rs-ingest = lib.mkIf cfg.shadow.enable {
@@ -485,6 +506,15 @@ in
       wantedBy = [ "sockets.target" ];
       listenStreams = [ cfg.shadow.ingestListen ];
       socketConfig.Backlog = 4096;
+    };
+
+    systemd.timers.octoflow-rs-compact = lib.mkIf shadowDaily {
+      description = "octoflow shadow daily Parquet file";
+      wantedBy = [ "timers.target" ];
+      timerConfig = {
+        OnCalendar = cfg.s3.daily.onCalendar;
+        Persistent = true;
+      };
     };
 
     systemd.timers.octoflow-compact = lib.mkIf (cfg.s3.bucket != null && cfg.s3.daily.enable) {

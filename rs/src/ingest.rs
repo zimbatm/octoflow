@@ -33,6 +33,78 @@ struct Ingest {
     cfg: Config,
     wal: Mutex<wal::Writer>,
     pack: Mutex<mpsc::Sender<PathBuf>>,
+    known: Mutex<Known>,
+}
+
+/// The deliveries that are stored, to store none twice: GitHub sends a
+/// delivery again under the same id when a person asks for it. Two sets
+/// of at most `limit` ids each; a full one takes the place of the older
+/// one, so the memory has a bound and an id stays for `limit` to twice
+/// `limit` deliveries. An id is 8 bytes of its hash: with a million ids
+/// the chance that a new one looks known is one in 10^13.
+struct Known {
+    now: std::collections::HashSet<u64>,
+    before: std::collections::HashSet<u64>,
+    limit: usize,
+}
+
+/// About three days of nixpkgs, which is how long GitHub keeps a delivery
+/// to send it again.
+const SEEN_LIMIT: usize = 600_000;
+
+impl Known {
+    fn new(limit: usize) -> Self {
+        Self {
+            now: Default::default(),
+            before: Default::default(),
+            limit,
+        }
+    }
+
+    fn key(id: &str) -> u64 {
+        use sha2::Digest;
+        let hash = Sha256::digest(id.as_bytes());
+        u64::from_le_bytes(hash[..8].try_into().expect("32 bytes"))
+    }
+
+    fn has(&self, id: &str) -> bool {
+        let key = Self::key(id);
+        self.now.contains(&key) || self.before.contains(&key)
+    }
+
+    fn add(&mut self, id: &str) {
+        if self.now.len() >= self.limit {
+            self.before = std::mem::take(&mut self.now);
+        }
+        self.now.insert(Self::key(id));
+    }
+
+    /// The deliveries on disk, so a start does not forget them.
+    fn load(data: &std::path::Path, pending: &[PathBuf], limit: usize) -> Result<Self> {
+        let mut known = Vec::new();
+        for path in pending {
+            known.extend(wal::read_segment(path)?.events.into_iter().map(|e| e.id));
+        }
+        // newest files first, until two sets are full
+        for (_, _, path) in wal::list_parquet(data)?.iter().rev() {
+            if known.len() >= 2 * limit {
+                break;
+            }
+            match pack::read_ids(path) {
+                Ok(ids) => {
+                    let mut ids: Vec<String> = ids.into_iter().map(|row| row.0).collect();
+                    ids.reverse();
+                    known.extend(ids);
+                }
+                Err(e) => eprintln!("ingest: {}: {e:#}", path.display()),
+            }
+        }
+        let mut all = Self::new(limit);
+        for id in known.iter().rev() {
+            all.add(id);
+        }
+        Ok(all)
+    }
 }
 
 type Outcome = (&'static str, StatusCode, &'static str);
@@ -232,7 +304,17 @@ impl Ingest {
             payload: body.to_vec(),
         };
         let mut wal = self.wal.lock().unwrap();
+        // under the lock of the log, so two copies that arrive together
+        // cannot both pass
+        let mut known = self.known.lock().unwrap();
+        if known.has(delivery) {
+            return ("duplicate", StatusCode::OK, "duplicate");
+        }
         let appended = wal.append(record);
+        if appended.is_ok() {
+            known.add(delivery);
+        }
+        drop(known);
         if appended.is_ok() && wal.size >= self.cfg.rotate_bytes {
             if let Err(e) = wal.rotate() {
                 eprintln!("ingest: rotate: {e:#}");
@@ -313,6 +395,7 @@ pub async fn run(cfg: Config) -> Result<()> {
         writer.closed.len()
     );
     let (tx, rx) = mpsc::channel::<PathBuf>();
+    let known = Known::load(&cfg.data, &writer.closed, SEEN_LIMIT)?;
     for path in writer.closed.drain(..) {
         tx.send(path)?;
     }
@@ -346,6 +429,7 @@ pub async fn run(cfg: Config) -> Result<()> {
     let state = Arc::new(Ingest {
         cfg,
         wal: Mutex::new(writer),
+        known: Mutex::new(known),
         pack: Mutex::new(tx),
     });
 
@@ -358,13 +442,10 @@ pub async fn run(cfg: Config) -> Result<()> {
 
     let timer = state.clone();
     std::thread::Builder::new()
-        .name("sync".into())
+        .name("rotate".into())
         .spawn(move || loop {
             std::thread::sleep(Duration::from_secs(1));
             let mut wal = timer.wal.lock().unwrap();
-            if let Err(e) = wal.sync() {
-                eprintln!("ingest: sync: {e:#}");
-            }
             if wal.opened.elapsed() >= Duration::from_secs(timer.cfg.rotate_secs) {
                 if let Err(e) = wal.rotate() {
                     eprintln!("ingest: rotate: {e:#}");
@@ -393,6 +474,40 @@ pub async fn run(cfg: Config) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_delivery_is_known_for_one_to_two_limits() {
+        let mut seen = Known::new(3);
+        for id in ["a", "b", "c"] {
+            assert!(!seen.has(id));
+            seen.add(id);
+        }
+        assert!(seen.has("a"));
+        // the fourth starts a new set; the first three stay for now
+        seen.add("d");
+        assert!(seen.has("a") && seen.has("d"));
+        for id in ["e", "f", "g"] {
+            seen.add(id);
+        }
+        assert!(!seen.has("a"), "the oldest set is gone");
+        assert!(seen.has("d") && seen.has("g"));
+    }
+
+    #[test]
+    fn a_start_knows_the_deliveries_on_disk() {
+        use crate::wal::{rotated, sample, Writer};
+        let dir = tempfile::tempdir().unwrap();
+        let mut w = Writer::open(dir.path()).unwrap();
+        w.append(sample(0)).unwrap();
+        let seg = rotated(&mut w);
+        pack::pack_segment(dir.path(), &seg).unwrap();
+        w.append(sample(1)).unwrap();
+        let pending = vec![rotated(&mut w)];
+        let seen = Known::load(dir.path(), &pending, 10).unwrap();
+        assert!(seen.has("delivery-0"), "from a packed file");
+        assert!(seen.has("delivery-1"), "from a segment");
+        assert!(!seen.has("delivery-2"));
+    }
 
     #[test]
     fn the_signature_is_the_hmac_that_github_sends() {

@@ -33,6 +33,7 @@ struct Api {
     clients: AtomicUsize,
     site: String,
     status: Mutex<Option<(Instant, String)>>,
+    stop: tokio::sync::watch::Sender<bool>,
 }
 
 #[derive(Deserialize, Default)]
@@ -185,6 +186,7 @@ async fn stream(
     }
     let client = Client(api.clone());
     let store = api.store.clone();
+    let mut stop = api.stop.subscribe();
 
     let (tx, rx) = mpsc::channel::<Result<Frame, Infallible>>(QUEUE);
     tokio::spawn(async move {
@@ -229,6 +231,9 @@ async fn stream(
         loop {
             // subscribe before the last look at the index, so that no
             // event falls between the two
+            if *stop.borrow() {
+                return;
+            }
             let mut live = store.tx.subscribe();
             loop {
                 let (scan, f) = (store.clone(), filter.clone());
@@ -272,6 +277,7 @@ async fn stream(
                 let msg = tokio::select! {
                     // a client that left must give its slot back at once
                     _ = tx.closed() => return,
+                    _ = stop.changed() => return,
                     msg = live.recv() => msg,
                 };
                 match msg {
@@ -280,7 +286,7 @@ async fn stream(
                             continue;
                         }
                         cursor = l.entry.seq;
-                        if store.matches(&filter, &l.entry)
+                        if store.matches_live(&filter, &l)
                             && wanted(l.entry.ts, &l.fields.action)
                             && tx
                                 .send(frame(
@@ -566,16 +572,24 @@ fn site_body(title: &str, intro: &str, streams: &str) -> Result<String> {
 
 pub async fn run(data: &std::path::Path, listen: &str, metrics_listen: String) -> Result<()> {
     let env = |name: &str| std::env::var(name).unwrap_or_default();
+    // the name of the Go services, so one setting is for both
+    let user_skip: Vec<String> = env("DISPATCH_USER_SKIP_EVENTS")
+        .split(',')
+        .filter(|t| !t.is_empty())
+        .map(str::to_string)
+        .collect();
     let title = Some(env("SITE_TITLE"))
         .filter(|t| !t.is_empty())
         .unwrap_or("Octoflow".into());
     let api = Arc::new(Api {
-        store: Store::open(data)?,
+        store: Store::open(data, user_skip)?,
         data: data.to_path_buf(),
         clients: AtomicUsize::new(0),
         site: site_body(&title, &env("SITE_INTRO"), &env("SITE_STREAMS"))?,
         status: Mutex::new(None),
+        stop: tokio::sync::watch::channel(false).0,
     });
+    let api_stop = api.stop.clone();
     let gauges = api.clone();
     metrics::collect(move || {
         let s = gauges.store.stats();
@@ -618,10 +632,16 @@ pub async fn run(data: &std::path::Path, listen: &str, metrics_listen: String) -
             get(|| async { json(StatusCode::OK, r#"{"status":"healthy"}"#.into()) }),
         )
         .with_state(api);
+    let stopper = api_stop;
     let listener = listener(listen)?;
     eprintln!("serve: listening on {}", listener.local_addr()?);
     axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown())
+        .with_graceful_shutdown(async move {
+            shutdown().await;
+            // an SSE stream never ends by itself: end them, or the stop
+            // waits for every client. A client comes back with its last id.
+            let _ = stopper.send(true);
+        })
         .await?;
     Ok(())
 }

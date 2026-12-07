@@ -34,7 +34,7 @@ pub fn read_cursor(data: &Path) -> u64 {
         .unwrap_or(0)
 }
 
-fn write_cursor(data: &Path, last: u64) -> Result<()> {
+pub fn write_cursor(data: &Path, last: u64) -> Result<()> {
     let tmp = data.join(".archive.cursor.tmp");
     fs::write(&tmp, last.to_string())?;
     fs::File::open(&tmp)?.sync_all()?;
@@ -42,27 +42,50 @@ fn write_cursor(data: &Path, last: u64) -> Result<()> {
     Ok(())
 }
 
-/// `{prefix}/{YYYY}/{MM}/{DD}/{file name}`, by the day the file was packed.
-fn key(prefix: &str, path: &Path) -> Result<Key> {
-    let packed: chrono::DateTime<chrono::Utc> = fs::metadata(path)?.modified()?.into();
+/// `{prefix}/{YYYY}/{MM}/{DD}/{file name}`, by the day of the first event
+/// of the file. Not by the time of the file: a wipe writes the file
+/// again, and its object must keep its name.
+pub fn key_of(path: &Path, prefix: &str) -> Result<Key> {
+    let first = crate::pack::read_ids(path)?
+        .first()
+        .map(|row| row.1)
+        .context("a packed file with no row")?;
+    let day = chrono::DateTime::from_timestamp_millis(first).unwrap_or_default();
     let name = path
         .file_name()
         .and_then(|n| n.to_str())
         .context("file name")?;
     Ok(Key::from(format!(
         "{prefix}/{}/{name}",
-        packed.format("%Y/%m/%d")
+        day.format("%Y/%m/%d")
     )))
 }
 
-async fn pass(cfg: &Config, store: &dyn ObjectStore) -> Result<()> {
+/// The bucket, with the credentials of the environment.
+pub fn open(
+    bucket: &str,
+    endpoint: Option<&str>,
+    region: &str,
+) -> Result<object_store::aws::AmazonS3> {
+    let mut builder = AmazonS3Builder::from_env()
+        .with_bucket_name(bucket)
+        .with_region(region);
+    if let Some(endpoint) = endpoint {
+        builder = builder
+            .with_endpoint(endpoint)
+            .with_allow_http(endpoint.starts_with("http://"));
+    }
+    Ok(builder.build()?)
+}
+
+pub async fn pass(cfg: &Config, store: &dyn ObjectStore) -> Result<()> {
     let mut cursor = read_cursor(&cfg.data);
     let files = wal::list_parquet(&cfg.data)?;
     for (_, last, path) in &files {
         if *last <= cursor {
             continue;
         }
-        let key = key(&cfg.prefix, path)?;
+        let key = key_of(path, &cfg.prefix)?;
         let bytes = fs::read(path)?;
         let size = bytes.len();
         store
@@ -96,15 +119,7 @@ async fn pass(cfg: &Config, store: &dyn ObjectStore) -> Result<()> {
 }
 
 pub async fn run(cfg: Config) -> Result<()> {
-    let mut builder = AmazonS3Builder::from_env()
-        .with_bucket_name(&cfg.bucket)
-        .with_region(&cfg.region);
-    if let Some(endpoint) = &cfg.endpoint {
-        builder = builder
-            .with_endpoint(endpoint)
-            .with_allow_http(endpoint.starts_with("http://"));
-    }
-    let store = builder.build()?;
+    let store = open(&cfg.bucket, cfg.endpoint.as_deref(), &cfg.region)?;
     fs::create_dir_all(wal::parquet_dir(&cfg.data))?;
     eprintln!(
         "archive: bucket {}, prefix {}, after sequence {}",
@@ -130,7 +145,9 @@ pub async fn run(cfg: Config) -> Result<()> {
     loop {
         if let Err(e) = pass(&cfg, &store).await {
             metrics::inc("octoflow_archive_failures_total", &[]);
-            eprintln!("archive: {e:#}");
+            // the storage answers an error with a page of XML
+            let text = format!("{e:#}");
+            eprintln!("archive: {}", text.lines().next().unwrap_or_default());
         }
         tokio::select! {
             _ = &mut stop => return Ok(()),
@@ -188,7 +205,8 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(keys.len(), 4);
-        let day = chrono::Utc::now().format("%Y/%m/%d");
+        // the day of the first event of the file, not of the upload
+        let day = "2026/11/30";
         assert!(
             keys.contains(&format!(
                 "github-events-rs/{day}/{}",

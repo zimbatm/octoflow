@@ -1,3 +1,4 @@
+mod admin;
 mod archive;
 mod event;
 mod ingest;
@@ -18,6 +19,49 @@ use std::path::{Path, PathBuf};
 struct Cli {
     #[command(subcommand)]
     command: Command,
+}
+
+/// Where the packed files and the daily files are in S3.
+#[derive(clap::Args)]
+struct Bucket {
+    #[arg(long, env = "S3_BUCKET")]
+    bucket: Option<String>,
+    #[arg(long, env = "S3_ENDPOINT")]
+    endpoint: Option<String>,
+    #[arg(long, env = "AWS_REGION", default_value = "auto")]
+    region: String,
+    #[arg(long, env = "S3_KEY_PREFIX", default_value = "github-events-rs")]
+    prefix: String,
+    /// `{prefix}-daily` when not set
+    #[arg(long, env = "S3_DAILY_PREFIX")]
+    daily_prefix: Option<String>,
+}
+
+impl Bucket {
+    fn daily(&self) -> String {
+        self.daily_prefix
+            .clone()
+            .unwrap_or_else(|| format!("{}-daily", self.prefix))
+    }
+
+    fn open(&self) -> Result<object_store::aws::AmazonS3> {
+        let bucket = self.bucket.as_deref().context("S3_BUCKET is not set")?;
+        archive::open(bucket, self.endpoint.as_deref(), &self.region)
+    }
+}
+
+fn date(s: &str) -> Result<chrono::NaiveDate, String> {
+    chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d")
+        .map_err(|_| format!("{s:?} is not a date such as 2026-12-06"))
+}
+
+fn list(s: &Option<String>) -> Vec<String> {
+    s.as_deref()
+        .unwrap_or("")
+        .split(',')
+        .filter(|p| !p.is_empty())
+        .map(str::to_string)
+        .collect()
 }
 
 #[derive(Subcommand)]
@@ -77,6 +121,78 @@ enum Command {
             hide_env_values = true
         )]
         secret: String,
+        files: Vec<PathBuf>,
+    },
+    /// Write one Parquet file per UTC day to S3, from the packed files
+    Compact {
+        #[arg(long, env = "OCTOFLOW_DATA_DIR")]
+        data_dir: PathBuf,
+        #[command(flatten)]
+        bucket: Bucket,
+        /// One day; without --day and --from, yesterday
+        #[arg(long, value_parser = date, conflicts_with = "from")]
+        day: Option<chrono::NaiveDate>,
+        #[arg(long, value_parser = date)]
+        from: Option<chrono::NaiveDate>,
+        /// Yesterday when not set
+        #[arg(long, value_parser = date, requires = "from")]
+        to: Option<chrono::NaiveDate>,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Download the packed files of S3 that the disk does not have; the
+    /// receiver must not run
+    Restore {
+        #[arg(long, env = "OCTOFLOW_DATA_DIR")]
+        data_dir: PathBuf,
+        #[command(flatten)]
+        bucket: Bucket,
+        /// Only the files of this day and later
+        #[arg(long, value_parser = date)]
+        from: Option<chrono::NaiveDate>,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Remove the selected events from the packed files, from S3 and from
+    /// the daily files; every selector given must match
+    Wipe {
+        #[arg(long, env = "OCTOFLOW_DATA_DIR")]
+        data_dir: PathBuf,
+        #[command(flatten)]
+        bucket: Bucket,
+        /// Delivery ids, separated by commas
+        #[arg(long)]
+        id: Option<String>,
+        /// Event types, separated by commas
+        #[arg(long)]
+        event: Option<String>,
+        #[arg(long)]
+        repo: Option<String>,
+        #[arg(long)]
+        org: Option<String>,
+        #[arg(long)]
+        user: Option<u64>,
+        #[arg(long)]
+        pr: Option<u64>,
+        #[arg(long)]
+        issue: Option<u64>,
+        #[arg(long, value_parser = date)]
+        from: Option<chrono::NaiveDate>,
+        /// The day of --from when not set
+        #[arg(long, value_parser = date, requires = "from")]
+        to: Option<chrono::NaiveDate>,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Compare a data directory with archive files of the same period, by
+    /// delivery id: for two systems that got the same deliveries
+    Compare {
+        #[arg(long, env = "OCTOFLOW_DATA_DIR")]
+        data_dir: PathBuf,
+        /// Seconds left out at each end of the common period, where one
+        /// side may have a delivery that the other has in its next file
+        #[arg(long, default_value_t = 120)]
+        margin_secs: i64,
         files: Vec<PathBuf>,
     },
     /// Compare the data directory with the archive files it was fed
@@ -174,6 +290,9 @@ fn digest(e: event::Event, mut f: event::Fields) -> Digest {
     // the archive has no number column
     f.number = 0;
     f.git_ref = String::new();
+    f.users.clear();
+    f.head_sha.clear();
+    f.prs.clear();
     Digest {
         id: e.id,
         event: e.event,
@@ -239,6 +358,78 @@ fn verify(data: &Path, files: &[PathBuf]) -> Result<()> {
     Ok(())
 }
 
+/// The ids of both sides in the period that both cover, and what each
+/// side has alone. The order and the exact times may differ: two
+/// receivers take one delivery at two moments.
+fn compare(data: &Path, margin_secs: i64, files: &[PathBuf]) -> Result<()> {
+    use std::collections::HashMap;
+    let mut stored: HashMap<String, i64> = HashMap::new();
+    for (_, _, path) in wal::list_parquet(data)? {
+        stored.extend(pack::read_ids(&path)?);
+    }
+    for (_, path) in wal::list_segments(data)? {
+        stored.extend(
+            wal::read_segment(&path)?
+                .events
+                .into_iter()
+                .map(|e| (e.id, e.received_at_ms)),
+        );
+    }
+    let mut archive: HashMap<String, i64> = HashMap::new();
+    for file in files {
+        archive.extend(pack::read_ids(file)?);
+    }
+    let span = |m: &HashMap<String, i64>| Some((*m.values().min()?, *m.values().max()?));
+    let (Some(s), Some(a)) = (span(&stored), span(&archive)) else {
+        bail!("one side has no event");
+    };
+    let (from, to) = (
+        s.0.max(a.0) + margin_secs * 1000,
+        s.1.min(a.1) - margin_secs * 1000,
+    );
+    if from >= to {
+        bail!("the two sides have no common period");
+    }
+    let within = |ts: i64| ts >= from && ts <= to;
+    let alone = |one: &HashMap<String, i64>, other: &HashMap<String, i64>| {
+        let mut ids: Vec<(i64, &str)> = one
+            .iter()
+            .filter(|(id, ts)| within(**ts) && !other.contains_key(*id))
+            .map(|(id, ts)| (*ts, id.as_str()))
+            .collect();
+        ids.sort();
+        ids.into_iter()
+            .map(|(ts, id)| format!("{} {id}", event::rfc3339(ts)))
+            .collect::<Vec<_>>()
+    };
+    let count = |m: &HashMap<String, i64>| m.values().filter(|ts| within(**ts)).count();
+    let (only_archive, only_stored) = (alone(&archive, &stored), alone(&stored, &archive));
+    println!(
+        "compare: from {} to {}",
+        event::rfc3339(from),
+        event::rfc3339(to)
+    );
+    println!(
+        "compare: {} in the archive files, {} in the data directory",
+        count(&archive),
+        count(&stored)
+    );
+    for (name, ids) in [
+        ("only in the archive files", &only_archive),
+        ("only in the data directory", &only_stored),
+    ] {
+        println!("compare: {} {name}", ids.len());
+        for id in ids.iter().take(20) {
+            println!("  {id}");
+        }
+    }
+    if !only_archive.is_empty() || !only_stored.is_empty() {
+        bail!("the two sides differ");
+    }
+    println!("compare: both sides have the same deliveries");
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let runtime = || {
         tokio::runtime::Builder::new_multi_thread()
@@ -295,6 +486,86 @@ fn main() -> Result<()> {
             runtime()?.block_on(archive::run(cfg))
         }
         Command::Replay { to, secret, files } => replay(&to, &secret, &files),
+        Command::Compact {
+            data_dir,
+            bucket,
+            day,
+            from,
+            to,
+            dry_run,
+        } => {
+            let last = to.unwrap_or_else(admin::yesterday);
+            let days: Vec<chrono::NaiveDate> = match (day, from) {
+                (Some(day), _) => vec![day],
+                (None, Some(from)) => from.iter_days().take_while(|d| *d <= last).collect(),
+                (None, None) => vec![admin::yesterday()],
+            };
+            let store = bucket.open()?;
+            runtime()?.block_on(admin::compact(
+                &data_dir,
+                &store,
+                &bucket.daily(),
+                &days,
+                dry_run,
+            ))
+        }
+        Command::Restore {
+            data_dir,
+            bucket,
+            from,
+            dry_run,
+        } => {
+            let store = bucket.open()?;
+            runtime()?.block_on(admin::restore(
+                &data_dir,
+                &store,
+                &bucket.prefix,
+                from,
+                dry_run,
+            ))
+        }
+        Command::Wipe {
+            data_dir,
+            bucket,
+            id,
+            event,
+            repo,
+            org,
+            user,
+            pr,
+            issue,
+            from,
+            to,
+            dry_run,
+        } => {
+            let selector = admin::Selector {
+                ids: list(&id),
+                events: list(&event),
+                repo,
+                org,
+                user,
+                pr,
+                issue,
+                from,
+                to,
+            };
+            // without a bucket only the disk is wiped
+            let store = bucket.bucket.is_some().then(|| bucket.open()).transpose()?;
+            let daily = bucket.daily();
+            let target = store.as_ref().map(|s| {
+                (
+                    s as &dyn object_store::ObjectStore,
+                    bucket.prefix.as_str(),
+                    Some(daily.as_str()),
+                )
+            });
+            runtime()?.block_on(admin::wipe(&data_dir, target, &selector, dry_run))
+        }
+        Command::Compare {
+            data_dir,
+            margin_secs,
+            files,
+        } => compare(&data_dir, margin_secs, &files),
         Command::Verify { data_dir, files } => verify(&data_dir, &files),
     }
 }

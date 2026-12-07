@@ -10,7 +10,8 @@ module wal {
   // sequences that a start skips when the last stop was not clean.
   // 0 is the code before the fix; the invariant noReuse then fails.
   pure val JUMP = 3
-  // the most records that the receiver takes between two syncs
+  // the most records that the kernel holds back: the receiver does not
+  // sync, so this is what the page cache has not written yet
   pure val MAX_UNSYNCED = 3
 
   var wal: Set[Entry]        // what the files of the log hold, as a process reads them
@@ -43,16 +44,17 @@ module wal {
     powerLosses' = powerLosses,
   }
 
+  // the kernel writes the log to the disk, some seconds after the append
   action syncLog = all {
     synced' = wal,
     wal' = wal, closed' = closed, cur' = cur, files' = files, nextSeq' = nextSeq,
     nextEv' = nextEv, acked' = acked, seen' = seen, powerLosses' = powerLosses,
   }
 
-  // rotate() syncs the segment before it opens the next
+  // rotate() opens the next segment; it does not sync the one it closes
   action rotate = all {
     wal.exists(r => r.seg == cur),
-    synced' = wal, closed' = closed.union(Set(cur)), cur' = nextSeq,
+    synced' = synced, closed' = closed.union(Set(cur)), cur' = nextSeq,
     wal' = wal, files' = files, nextSeq' = nextSeq, nextEv' = nextEv, acked' = acked,
     seen' = seen, powerLosses' = powerLosses,
   }

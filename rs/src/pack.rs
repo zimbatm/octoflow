@@ -44,6 +44,10 @@ pub fn schema() -> SchemaRef {
     fields.extend(AFTER.iter().map(|n| Field::new(*n, DataType::Utf8, false)));
     fields.push(Field::new("number", DataType::Int64, false));
     fields.push(Field::new("ref", DataType::Utf8, false));
+    // lists as text, "1,2,3": a reader of the file needs no list type
+    for name in ["users", "head_sha", "prs"] {
+        fields.push(Field::new(name, DataType::Utf8, false));
+    }
     Arc::new(Schema::new(fields))
 }
 
@@ -75,6 +79,10 @@ pub fn write_file(dir: &Path, events: &[Event]) -> Result<PathBuf> {
     fn text<'a>(n: usize, f: impl Fn(usize) -> &'a str) -> ArrayRef {
         Arc::new(StringArray::from_iter_values((0..n).map(f)))
     }
+    let lists: Vec<(String, String)> = fields
+        .iter()
+        .map(|f| (joined(&f.users), joined(&f.prs)))
+        .collect();
     let payloads: Vec<std::borrow::Cow<str>> = events
         .iter()
         .map(|e| String::from_utf8_lossy(&e.payload))
@@ -100,6 +108,9 @@ pub fn write_file(dir: &Path, events: &[Event]) -> Result<PathBuf> {
             fields.iter().map(|f| f.number as i64),
         )),
         text(events.len(), |i| &fields[i].git_ref),
+        text(events.len(), |i| &lists[i].0),
+        text(events.len(), |i| &fields[i].head_sha),
+        text(events.len(), |i| &lists[i].1),
     ];
     let batch = RecordBatch::try_new(schema(), columns)?;
 
@@ -164,12 +175,51 @@ fn times(batch: &RecordBatch) -> Result<Vec<i64>> {
     Ok(a.values().to_vec())
 }
 
+fn joined<T: ToString>(list: &[T]) -> String {
+    list.iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn split<T: std::str::FromStr>(text: &str) -> Vec<T> {
+    text.split(',').filter_map(|p| p.parse().ok()).collect()
+}
+
+/// A column that files of an older version do not have.
+fn optional<'a>(batch: &'a RecordBatch, name: &str) -> Option<&'a StringArray> {
+    batch.column_by_name(name)?.as_any().downcast_ref()
+}
+
 fn refs(batch: &RecordBatch) -> Option<&StringArray> {
     batch.column_by_name("ref")?.as_any().downcast_ref()
 }
 
 fn numbers(batch: &RecordBatch) -> Option<&Int64Array> {
     batch.column_by_name("number")?.as_any().downcast_ref()
+}
+
+/// The delivery id and the time of each row of a packed file, in order.
+pub fn read_ids(path: &Path) -> Result<Vec<(String, i64)>> {
+    let builder = ParquetRecordBatchReaderBuilder::try_new(File::open(path)?)?;
+    let mask = ProjectionMask::columns(builder.parquet_schema(), ["id", "received_at"]);
+    let mut out = Vec::new();
+    for batch in builder
+        .with_projection(mask)
+        .with_batch_size(8192)
+        .build()?
+    {
+        let batch = batch?;
+        let ts = times(&batch)?;
+        out.extend(
+            strings(&batch, "id")?
+                .iter()
+                .flatten()
+                .map(str::to_string)
+                .zip(ts),
+        );
+    }
+    Ok(out)
 }
 
 /// One row of a packed file without its payload.
@@ -204,6 +254,11 @@ pub fn read_index(path: &Path) -> Result<Vec<IndexRow>> {
         let ts = times(&batch)?;
         let number = numbers(&batch);
         let git_ref = refs(&batch);
+        let (users, head_sha, prs) = (
+            optional(&batch, "users"),
+            optional(&batch, "head_sha"),
+            optional(&batch, "prs"),
+        );
         let (event, action) = (strings(&batch, "event")?, strings(&batch, "action")?);
         let (repo, org, sender) = (
             strings(&batch, "repository")?,
@@ -215,9 +270,9 @@ pub fn read_index(path: &Path) -> Result<Vec<IndexRow>> {
             strings(&batch, "organization_id")?,
             strings(&batch, "sender_id")?,
         );
-        for i in 0..batch.num_rows() {
+        for (i, &time) in ts.iter().enumerate() {
             out.push(IndexRow {
-                ts: ts[i],
+                ts: time,
                 event: event.value(i).to_string(),
                 fields: Fields {
                     action: action.value(i).to_string(),
@@ -229,6 +284,9 @@ pub fn read_index(path: &Path) -> Result<Vec<IndexRow>> {
                     sender_id: sender_id.value(i).to_string(),
                     number: number.map_or(0, |n| n.value(i) as u64),
                     git_ref: git_ref.map_or(String::new(), |r| r.value(i).to_string()),
+                    users: users.map_or(Vec::new(), |c| split(c.value(i))),
+                    head_sha: head_sha.map_or(String::new(), |c| c.value(i).to_string()),
+                    prs: prs.map_or(Vec::new(), |c| split(c.value(i))),
                 },
             });
         }
@@ -275,6 +333,11 @@ pub fn scan(
         let ts = times(&batch)?;
         let number = numbers(&batch);
         let git_ref = refs(&batch);
+        let (users, head_sha, prs) = (
+            optional(&batch, "users"),
+            optional(&batch, "head_sha"),
+            optional(&batch, "prs"),
+        );
         let s = |name| strings(&batch, name);
         let (id, event, hook, inst, payload) = (
             s("id")?,
@@ -291,10 +354,10 @@ pub fn scan(
         );
         let (org_id, repo_id, sender_id) =
             (s("organization_id")?, s("repository_id")?, s("sender_id")?);
-        for i in 0..batch.num_rows() {
+        for (i, &time) in ts.iter().enumerate() {
             let e = Event {
                 seq: 0,
-                received_at_ms: ts[i],
+                received_at_ms: time,
                 id: id.value(i).to_string(),
                 event: event.value(i).to_string(),
                 hook_id: hook.value(i).to_string(),
@@ -311,12 +374,121 @@ pub fn scan(
                 sender_id: sender_id.value(i).to_string(),
                 number: number.map_or(0, |n| n.value(i) as u64),
                 git_ref: git_ref.map_or(String::new(), |r| r.value(i).to_string()),
+                users: users.map_or(Vec::new(), |c| split(c.value(i))),
+                head_sha: head_sha.map_or(String::new(), |c| c.value(i).to_string()),
+                prs: prs.map_or(Vec::new(), |c| split(c.value(i))),
             };
             each(rows.map_or(done, |r| r[done]), e, f)?;
             done += 1;
         }
     }
     Ok(())
+}
+
+/// Every row of a packed file, with the sequence that its place gives it.
+pub fn read_file(path: &Path, first_seq: u64) -> Result<Vec<(Event, Fields)>> {
+    let mut out = Vec::new();
+    scan(path, None, &mut |row, mut e, f| {
+        e.seq = first_seq + row as u64;
+        out.push((e, f));
+        Ok(())
+    })?;
+    Ok(out)
+}
+
+/// A row whose event was wiped: its place stays, so the sequences of
+/// the rows after it stay too.
+pub fn is_wiped(e: &Event) -> bool {
+    e.event.is_empty()
+}
+
+pub fn wiped(e: &Event) -> Event {
+    Event {
+        seq: e.seq,
+        received_at_ms: e.received_at_ms,
+        id: String::new(),
+        event: String::new(),
+        hook_id: String::new(),
+        hook_installation: String::new(),
+        payload: b"{}".to_vec(),
+    }
+}
+
+/// The file of one day for a public dataset: the columns of the daily
+/// file of the Go services, in their order, and nothing else.
+pub struct DailyWriter {
+    writer: ArrowWriter<File>,
+    schema: SchemaRef,
+    rows: usize,
+}
+
+impl DailyWriter {
+    pub fn create(path: &Path) -> Result<Self> {
+        let all = schema();
+        // the first 14 columns are those of the archive; the rest is for
+        // the index of this program
+        let schema: SchemaRef = Arc::new(Schema::new(all.fields()[..14].to_vec()));
+        let mut props = WriterProperties::builder()
+            .set_compression(Compression::ZSTD(ZstdLevel::try_new(3).unwrap()))
+            .set_max_row_group_row_count(None)
+            .set_data_page_size_limit(1 << 20);
+        for col in ["payload", "metadata"] {
+            let path = ColumnPath::from(col);
+            props = props
+                .set_column_statistics_enabled(path.clone(), EnabledStatistics::None)
+                .set_column_dictionary_enabled(path, false);
+        }
+        let writer =
+            ArrowWriter::try_new(File::create(path)?, schema.clone(), Some(props.build()))?;
+        Ok(Self {
+            writer,
+            schema,
+            rows: 0,
+        })
+    }
+
+    /// Writes the rows as one row group.
+    pub fn group(&mut self, rows: &[(Event, Fields)]) -> Result<()> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let text = |f: &dyn Fn(&(Event, Fields)) -> &str| -> ArrayRef {
+            Arc::new(StringArray::from_iter_values(rows.iter().map(f)))
+        };
+        let payloads: Vec<std::borrow::Cow<str>> = rows
+            .iter()
+            .map(|r| String::from_utf8_lossy(&r.0.payload))
+            .collect();
+        let columns: Vec<ArrayRef> = vec![
+            text(&|r| &r.0.id),
+            text(&|r| &r.0.event),
+            text(&|r| &r.0.hook_id),
+            text(&|r| &r.0.hook_installation),
+            Arc::new(TimestampMillisecondArray::from_iter_values(
+                rows.iter().map(|r| r.0.received_at_ms),
+            )),
+            Arc::new(StringArray::from_iter_values(payloads.iter())),
+            text(&|r| &r.1.repository),
+            text(&|r| &r.1.organization),
+            text(&|r| &r.1.sender),
+            text(&|r| &r.1.action),
+            text(&|r| &r.1.organization_id),
+            text(&|r| &r.1.repository_id),
+            text(&|r| &r.1.sender_id),
+            text(&|_| ""),
+        ];
+        self.writer
+            .write(&RecordBatch::try_new(self.schema.clone(), columns)?)?;
+        self.writer.flush()?;
+        self.rows += rows.len();
+        Ok(())
+    }
+
+    /// Closes the file and returns the number of its rows.
+    pub fn finish(self) -> Result<usize> {
+        self.writer.into_inner()?.sync_all()?;
+        Ok(self.rows)
+    }
 }
 
 #[cfg(test)]

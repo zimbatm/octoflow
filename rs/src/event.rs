@@ -28,6 +28,12 @@ pub struct Fields {
     pub number: u64,
     /// the git ref of a push, create or delete; empty when there is none
     pub git_ref: String,
+    /// the ids of every involved user, the sender first
+    pub users: Vec<u64>,
+    /// the head commit of a pull request or of a CI event
+    pub head_sha: String,
+    /// the pull requests that a CI event names
+    pub prs: Vec<u32>,
 }
 
 fn text(v: Option<&Value>) -> String {
@@ -93,13 +99,90 @@ pub fn extract(event: &str, payload: &[u8]) -> Result<Fields> {
         None
     };
     if let Some(n) = holder.and_then(|h| h.get("number")) {
-        f.number = match n {
-            Value::Number(n) => n.as_u64().unwrap_or(0),
-            Value::String(s) => s.parse().unwrap_or(0),
-            _ => 0,
-        };
+        f.number = number(n);
+    }
+
+    // every involved user: the sender, the author, the assignees, the
+    // requested reviewers, the authors of a comment and of a review, and
+    // the members of a team
+    let mut users: Vec<u64> = Vec::new();
+    let mut user = |account: Option<&Value>| {
+        let id = account
+            .and_then(|a| a.get("id"))
+            .map(|i| id(Some(i)))
+            .and_then(|i| i.parse::<u64>().ok());
+        if let Some(id) = id.filter(|id| !users.contains(id)) {
+            users.push(id);
+        }
+    };
+    let each = |list: Option<&Value>| list.and_then(Value::as_array).cloned().unwrap_or_default();
+    user(v.get("sender"));
+    if let Some(h) = holder {
+        user(h.get("user"));
+        for a in each(h.get("assignees")) {
+            user(Some(&a));
+        }
+        for a in each(h.get("requested_reviewers")) {
+            user(Some(&a));
+        }
+    }
+    if matches!(event, "team" | "team_add") {
+        for a in each(v.get("team").and_then(|t| t.get("members"))) {
+            user(Some(&a));
+        }
+    }
+    user(v.get("comment").and_then(|c| c.get("user")));
+    user(v.get("review").and_then(|r| r.get("user")));
+    f.users = users;
+
+    // the head commit: what ties a CI event to its pull request
+    let ci = match event {
+        "check_run" | "check_suite" | "workflow_run" | "workflow_job" => v.get(event),
+        _ => None,
+    };
+    f.head_sha = if is_pr_type(event) {
+        text(
+            holder
+                .and_then(|h| h.get("head"))
+                .and_then(|h| h.get("sha")),
+        )
+    } else if event == "status" {
+        text(v.get("sha"))
+    } else {
+        text(ci.and_then(|c| c.get("head_sha")))
+    };
+    // GitHub names the pull requests of a CI event, unless they come from
+    // a fork. One whose base is another repository is not of this one.
+    for pr in each(ci.and_then(|c| c.get("pull_requests"))) {
+        let base = id(pr
+            .get("base")
+            .and_then(|b| b.get("repo"))
+            .and_then(|r| r.get("id")));
+        let n = pr.get("number").map(number).unwrap_or(0) as u32;
+        if n > 0
+            && (base.is_empty() || base == f.repository_id)
+            && f.prs.len() < 16
+            && !f.prs.contains(&n)
+        {
+            f.prs.push(n);
+        }
     }
     Ok(f)
+}
+
+fn number(n: &Value) -> u64 {
+    match n {
+        Value::Number(n) => n.as_u64().unwrap_or(0),
+        Value::String(s) => s.parse().unwrap_or(0),
+        _ => 0,
+    }
+}
+
+pub fn is_ci_type(event: &str) -> bool {
+    matches!(
+        event,
+        "check_run" | "check_suite" | "workflow_run" | "workflow_job" | "status"
+    )
 }
 
 pub fn rfc3339(ms: i64) -> String {
@@ -169,6 +252,26 @@ mod tests {
         assert_eq!(f.organization_id, "487568");
         assert_eq!(f.sender_id, "2");
         assert_eq!(f.number, 7);
+    }
+
+    #[test]
+    fn extract_reads_the_users_and_the_link_of_a_ci_event() {
+        let p = br#"{"sender":{"id":2},"pull_request":{"number":7,"user":{"id":3},"head":{"sha":"abc"},
+            "assignees":[{"id":4},{"id":2}],"requested_reviewers":[{"id":5}]},"review":{"user":{"id":6}},
+            "repository":{"id":111}}"#;
+        let f = extract("pull_request_review", p).unwrap();
+        assert_eq!(f.users, vec![2, 3, 4, 5, 6]);
+        assert_eq!(f.head_sha, "abc");
+
+        let p = br#"{"repository":{"id":111},"check_run":{"head_sha":"abc","pull_requests":[
+            {"number":7,"base":{"repo":{"id":111}}},{"number":9,"base":{"repo":{"id":222}}},{"number":7}]}}"#;
+        let f = extract("check_run", p).unwrap();
+        assert_eq!((f.head_sha.as_str(), f.prs.clone()), ("abc", vec![7]));
+        assert_eq!(
+            extract("status", br#"{"sha":"def"}"#).unwrap().head_sha,
+            "def"
+        );
+        assert_eq!(extract("push", br#"{"sha":"def"}"#).unwrap().head_sha, "");
     }
 
     #[test]
