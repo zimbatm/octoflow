@@ -335,8 +335,9 @@ impl Store {
     /// `user_skip`: event types that are on no user route, for example the
     /// CI events, whose user is a bot.
     pub fn open(data: &Path, user_skip: Vec<String>) -> Result<Arc<Self>> {
-        std::fs::create_dir_all(wal::wal_dir(data))?;
-        std::fs::create_dir_all(wal::parquet_dir(data))?;
+        // a reader may have the directory read-only; the receiver makes it
+        let _ = std::fs::create_dir_all(wal::wal_dir(data));
+        let _ = std::fs::create_dir_all(wal::parquet_dir(data));
         let store = Arc::new(Self {
             data: data.to_path_buf(),
             inner: RwLock::new(Inner {

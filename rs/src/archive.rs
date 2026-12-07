@@ -23,19 +23,21 @@ pub struct Config {
 }
 
 fn cursor_path(data: &Path) -> PathBuf {
-    data.join("archive.cursor")
+    wal::state_dir(data).join("archive.cursor")
 }
 
 /// The last sequence that is in the bucket.
 pub fn read_cursor(data: &Path) -> u64 {
-    fs::read_to_string(cursor_path(data))
-        .ok()
-        .and_then(|s| s.trim().parse().ok())
+    // the second place is where an older version kept it
+    [cursor_path(data), data.join("archive.cursor")]
+        .iter()
+        .find_map(|path| fs::read_to_string(path).ok()?.trim().parse().ok())
         .unwrap_or(0)
 }
 
 pub fn write_cursor(data: &Path, last: u64) -> Result<()> {
-    let tmp = data.join(".archive.cursor.tmp");
+    fs::create_dir_all(wal::state_dir(data))?;
+    let tmp = wal::state_dir(data).join(".archive.cursor.tmp");
     fs::write(&tmp, last.to_string())?;
     fs::File::open(&tmp)?.sync_all()?;
     fs::rename(&tmp, cursor_path(data))?;
@@ -142,16 +144,24 @@ pub async fn run(cfg: Config) -> Result<()> {
     });
     metrics::serve(cfg.metrics_listen.clone()).await?;
     let mut stop = std::pin::pin!(crate::ingest::shutdown());
+    let mut failures = 0u32;
     loop {
-        if let Err(e) = pass(&cfg, &store).await {
-            metrics::inc("octoflow_archive_failures_total", &[]);
-            // the storage answers an error with a page of XML
-            let text = format!("{e:#}");
-            eprintln!("archive: {}", text.lines().next().unwrap_or_default());
+        match pass(&cfg, &store).await {
+            Ok(()) => failures = 0,
+            Err(e) => {
+                failures += 1;
+                metrics::inc("octoflow_archive_failures_total", &[]);
+                // the storage answers an error with a page of XML
+                let text = format!("{e:#}");
+                eprintln!("archive: {}", text.lines().next().unwrap_or_default());
+            }
         }
+        // a pass that fails may have sent a file before it failed: wait
+        // longer each time, up to 5 minutes, and not send it every 10 seconds
+        let wait = Duration::from_secs((10u64 << failures.min(5)).min(300));
         tokio::select! {
             _ = &mut stop => return Ok(()),
-            _ = tokio::time::sleep(Duration::from_secs(10)) => {}
+            _ = tokio::time::sleep(wait) => {}
         }
     }
 }

@@ -52,7 +52,8 @@ pub async fn compact(
     }
     for day in days {
         let (from, to) = (day_start(*day), day_start(*day + chrono::Days::new(1)));
-        let tmp = data.join(format!(".daily-{day}.parquet"));
+        fs::create_dir_all(wal::state_dir(data))?;
+        let tmp = wal::state_dir(data).join(format!(".daily-{day}.parquet"));
         let mut writer = pack::DailyWriter::create(&tmp)?;
         let mut seen = HashSet::new();
         let mut group: Vec<(Event, Fields)> = Vec::new();

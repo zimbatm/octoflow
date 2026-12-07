@@ -33,9 +33,9 @@ loaded, it starts the second one again, if the second one runs an older
 package or older settings. A crash of the first reader does not touch
 the second.
 
-Each reader has a memory limit, `shadow.serveMemoryMax`, and no swap.
-Past it the kernel stops that reader and systemd starts it again, while
-the other one answers.
+Each unit has a memory limit, `shadow.memoryMax`, and no swap. Past it
+Past it the kernel stops that unit and systemd starts it again. For a
+reader, the other one answers meanwhile.
 
 ## Compare
 

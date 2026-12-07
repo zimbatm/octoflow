@@ -34,6 +34,8 @@ struct Ingest {
     wal: Mutex<wal::Writer>,
     pack: Mutex<mpsc::Sender<PathBuf>>,
     known: Mutex<Known>,
+    /// the memory that the bodies of the requests may take at once, in KiB
+    budget: tokio::sync::Semaphore,
 }
 
 /// The deliveries that are stored, to store none twice: GitHub sends a
@@ -51,6 +53,9 @@ struct Known {
 /// About three days of nixpkgs, which is how long GitHub keeps a delivery
 /// to send it again.
 const SEEN_LIMIT: usize = 600_000;
+
+/// 64 MiB, more than two deliveries of the largest size.
+const BODY_BUDGET_KIB: usize = 64 * 1024;
 
 impl Known {
     fn new(limit: usize) -> Self {
@@ -134,7 +139,7 @@ fn signature_ok(secret: &str, body: &[u8], header: &str) -> bool {
 /// A delivery that carried an event and did not get stored. /status
 /// counts these; the read side takes them from this file.
 pub fn refused_log(data: &std::path::Path) -> PathBuf {
-    data.join("refused.log")
+    wal::state_dir(data).join("refused.log")
 }
 
 fn refused(status: &str) -> bool {
@@ -157,6 +162,14 @@ async fn webhook(State(s): State<Arc<Ingest>>, request: Request) -> Response {
     let started = std::time::Instant::now();
     let (parts, body) = request.into_parts();
     let headers = parts.headers;
+    // a delivery waits for its share of the memory before its body is
+    // read, so many large ones at once cannot take more than the budget
+    let declared = head(&headers, "content-length")
+        .parse::<usize>()
+        .unwrap_or(s.cfg.max_payload)
+        .min(s.cfg.max_payload);
+    let share = (declared / 1024 + 1).min(BODY_BUDGET_KIB) as u32;
+    let _share = s.budget.acquire_many(share).await;
     let mut seen = Seen::default();
     let (status, code, message) = match s.before_body(&headers) {
         Some(early) => early,
@@ -389,6 +402,12 @@ pub async fn run(cfg: Config) -> Result<()> {
         anyhow::bail!("WEBHOOK_SECRET is not set; set WEBHOOK_ALLOW_UNSIGNED=true to accept unsigned deliveries");
     }
     let mut writer = wal::Writer::open(&cfg.data)?;
+    // what a packer that was killed left behind
+    for entry in std::fs::read_dir(wal::parquet_dir(&cfg.data))?.flatten() {
+        if entry.file_name().to_string_lossy().starts_with(".tmp-") {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
     eprintln!(
         "ingest: next sequence {}, {} segments to pack",
         writer.next_seq,
@@ -430,6 +449,7 @@ pub async fn run(cfg: Config) -> Result<()> {
         cfg,
         wal: Mutex::new(writer),
         known: Mutex::new(known),
+        budget: tokio::sync::Semaphore::new(BODY_BUDGET_KIB),
         pack: Mutex::new(tx),
     });
 

@@ -205,10 +205,15 @@ in
         default = "127.0.0.1:8192";
         description = "The address of a second reader of the shadow, so that one answers while the other starts again. `null` runs one reader.";
       };
-      serveMemoryMax = lib.mkOption {
-        type = lib.types.str;
-        default = "1G";
-        description = "The memory that each reader of the shadow may use, as systemd `MemoryMax`, with no swap. The index takes about 250 MB for 30 days of nixpkgs.";
+      memoryMax = lib.mkOption {
+        type = lib.types.attrsOf lib.types.str;
+        default = {
+          ingest = "512M";
+          serve = "1G";
+          archive = "512M";
+          compact = "1G";
+        };
+        description = "The memory that each unit of the shadow may use, by its command, as systemd `MemoryMax`, with no swap. Past it the kernel stops that unit. A reader takes about 250 MB for the index of 30 days of nixpkgs; the receiver and the backup take less than 100 MB.";
       };
       s3KeyPrefix = lib.mkOption {
         type = lib.types.nullOr lib.types.str;
@@ -440,7 +445,19 @@ in
     }
     // lib.optionalAttrs cfg.shadow.enable (
       let
-        # the three units share one data directory, so one user
+        port = address: lib.last (lib.splitString ":" address);
+        # a unit may listen on its own addresses and on nothing else
+        listens = addresses: {
+          SocketBindDeny = "any";
+          SocketBindAllow = map (a: "tcp:${port a}") (lib.filter (a: a != "") addresses);
+        };
+        # the receiver and the readers talk to nginx and to the scrape of
+        # the metrics, both on this host; the backup talks to the bucket
+        onlyThisHost = {
+          IPAddressDeny = "any";
+          IPAddressAllow = "localhost";
+        };
+        # the units share one data directory, so one user
         shadowUnit =
           description: command: extra:
           lib.recursiveUpdate {
@@ -456,6 +473,19 @@ in
               RestartSec = 1;
               StateDirectory = "octoflow-rs";
               ExecStart = "${lib.getExe cfg.shadow.package} ${command}";
+              # past its memory the kernel stops this unit, and no other
+              # one pays: the services, or the unit that takes deliveries
+              MemoryMax = cfg.shadow.memoryMax.${command};
+              MemorySwapMax = 0;
+              TasksMax = 256;
+              LimitNOFILE = 8192;
+              # beyond the settings of the services
+              PrivateUsers = true;
+              RemoveIPC = true;
+              KeyringMode = "private";
+              DevicePolicy = "closed";
+              NoExecPaths = [ "/" ];
+              ExecPaths = [ "/nix/store" ];
             };
           } extra;
       in
@@ -464,9 +494,12 @@ in
           requires = [ "octoflow-rs-ingest.socket" ];
           environment.WEBHOOK_LISTEN_ADDR = cfg.shadow.ingestListen;
           environment.METRICS_LISTEN_ADDR = cfg.metricsListen.rs-ingest or "";
-          serviceConfig.EnvironmentFile = lib.optional (
-            cfg.webhook.environmentFile != null
-          ) cfg.webhook.environmentFile;
+          serviceConfig =
+            onlyThisHost
+            // listens [ (cfg.metricsListen.rs-ingest or "") ]
+            // {
+              EnvironmentFile = lib.optional (cfg.webhook.environmentFile != null) cfg.webhook.environmentFile;
+            };
         };
       }
       // (
@@ -482,14 +515,18 @@ in
                   SSE_LISTEN_ADDR = listen;
                   METRICS_LISTEN_ADDR = metrics;
                 };
-                serviceConfig = {
-                  # ready is when the index is loaded, not when the process is up
-                  Type = "notify";
-                  # the index and the replays in memory have a bound; past
-                  # it the kernel stops this reader, and no other unit pays
-                  MemoryMax = cfg.shadow.serveMemoryMax;
-                  MemorySwapMax = 0;
-                };
+                serviceConfig =
+                  onlyThisHost
+                  // listens [
+                    listen
+                    metrics
+                  ]
+                  // {
+                    # ready is when the index is loaded, not when the process is up
+                    Type = "notify";
+                    # a reader reads the files and writes none
+                    StateDirectory = "octoflow-rs::ro";
+                  };
               } extra
             );
           second = cfg.shadow.secondServeListen != null;
@@ -502,7 +539,7 @@ in
             builtins.toJSON {
               package = "${cfg.shadow.package}";
               environment = cfg.environment // siteEnvironment;
-              inherit (cfg.shadow) secondServeListen serveMemoryMax;
+              inherit (cfg.shadow) secondServeListen memoryMax;
               metrics = cfg.metricsListen.rs-serve-2 or "";
             }
           );
@@ -545,9 +582,9 @@ in
             OCTOFLOW_RETENTION_DAYS = toString cfg.shadow.retentionDays;
             METRICS_LISTEN_ADDR = cfg.metricsListen.rs-archive or "";
           };
-          serviceConfig.EnvironmentFile = lib.optional (
-            cfg.s3.environmentFile != null
-          ) cfg.s3.environmentFile;
+          serviceConfig = listens [ (cfg.metricsListen.rs-archive or "") ] // {
+            EnvironmentFile = lib.optional (cfg.s3.environmentFile != null) cfg.s3.environmentFile;
+          };
         };
       }
       // lib.optionalAttrs shadowDaily {
@@ -561,7 +598,7 @@ in
             S3_KEY_PREFIX = cfg.shadow.s3KeyPrefix;
             S3_DAILY_PREFIX = "${cfg.shadow.s3KeyPrefix}-daily";
           };
-          serviceConfig = {
+          serviceConfig = listens [ ] // {
             Type = "oneshot";
             Restart = "no";
             EnvironmentFile = lib.optional (cfg.s3.environmentFile != null) cfg.s3.environmentFile;

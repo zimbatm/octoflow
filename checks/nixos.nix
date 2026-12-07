@@ -90,6 +90,8 @@ pkgs.testers.runNixOSTest {
     };
 
   testScript = ''
+    # systemd-analyze security: 0 is locked down, 10 is open
+    EXPOSURE = 1.5
     import json
 
     payload = json.dumps({
@@ -345,6 +347,30 @@ pkgs.testers.runNixOSTest {
         timeout=30,
       )
 
+    with subtest("the shadow and the services give one event the same JSON"):
+      def big(port):
+        return machine.succeed(
+          f"(timeout 3 curl -sN 'http://127.0.0.1:{port}/events/type/push?last=20&payload=none' || true) "
+          "| grep '^data: ' | grep '\"id\":\"vm-big-shadow\"' | sed 's/^data: //' | jq -cS 'del(.received_at)'"
+        ).strip()
+      assert big(8191) != "" and big(8181) == big(8191), f"services: {big(8181)}\nshadow:   {big(8191)}"
+
+    with subtest("the shadow units are locked down"):
+      for unit in ["octoflow-rs-ingest", "octoflow-rs-serve", "octoflow-rs-serve-2", "octoflow-rs-archive"]:
+        exposure = machine.succeed(f"systemd-analyze security --no-pager {unit}.service | tail -1 | grep -oE '[0-9]+\\.[0-9]+' | head -1").strip()
+        print(f"{unit}: exposure {exposure}")
+        assert float(exposure) <= EXPOSURE, f"{unit}: exposure {exposure}"
+        limits = machine.succeed(f"systemctl show {unit} -p MemoryMax -p MemorySwapMax").split()
+        assert "MemoryMax=infinity" not in limits and "MemorySwapMax=0" in limits, f"{unit}: {limits}"
+      # a reader has the files read-only, the receiver does not
+      reader = machine.succeed("systemctl show octoflow-rs-serve -p MainPID --value").strip()
+      machine.fail(f"nsenter -t {reader} -m touch /var/lib/octoflow-rs/parquet/x")
+      receiver = machine.succeed("systemctl show octoflow-rs-ingest -p MainPID --value").strip()
+      machine.succeed(f"nsenter -t {receiver} -m sh -c 'touch /var/lib/octoflow-rs/x && rm /var/lib/octoflow-rs/x'")
+      # the receiver and the readers reach this host only; the backup reaches the bucket
+      for unit in ["octoflow-rs-ingest", "octoflow-rs-serve"]:
+        assert "IPAddressDeny=" in machine.succeed(f"systemctl show {unit} -p IPAddressDeny") and machine.succeed(f"systemctl show {unit} -p IPAddressDeny --value").strip() != "", unit
+
     with subtest("a shadow that hangs holds a delivery for 2 seconds at most"):
       machine.succeed("systemctl kill --signal=SIGSTOP octoflow-rs-ingest.service")
       code = machine.succeed(
@@ -453,5 +479,59 @@ pkgs.testers.runNixOSTest {
         "(timeout 3 curl -sN 'http://127.0.0.1:8181/events/pr/111/7?last=10' || true) | grep -q '\"id\":\"vm-shadow-down\"'",
         timeout=30,
       )
+
+    def next_sequence():
+      return int(machine.succeed("curl -sf http://127.0.0.1:9190/metrics | grep '^octoflow_wal_next_sequence ' | cut -d' ' -f2").strip())
+
+    def shadow_has(delivery):
+      return "(timeout 3 curl -sN 'http://127.0.0.1:8191/events?last=200&payload=none' || true) | grep -q '\"id\":\"" + delivery + "\"'"
+
+    with subtest("after a power loss the shadow has what was packed and uses no sequence again"):
+      machine.succeed("systemctl start octoflow-rs-ingest.socket octoflow-rs-ingest.service")
+      machine.wait_for_open_port(9190)
+      assert through_nginx("vm-packed") == "200"
+      # packed, so on the disk: a segment closes after 2 seconds
+      machine.wait_until_succeeds("ls /var/lib/octoflow-rs/parquet | wc -l > /tmp/files; test $(ls /var/lib/octoflow-rs/wal | wc -l) = 1 && test $(stat -c %s /var/lib/octoflow-rs/wal/*) = 8", timeout=30)
+      machine.wait_until_succeeds(shadow_has("vm-packed"), timeout=30)
+      before = next_sequence()
+      # in the log only, and the kernel has not written it yet
+      assert through_nginx("vm-not-written") == "200"
+      machine.crash()
+      machine.start()
+      for unit in ["nats", "octoflow-webhook", "octoflow-rs-ingest", "octoflow-rs-serve", "nginx"]:
+        machine.wait_for_unit(unit + ".service")
+      machine.wait_for_open_port(8191)
+      machine.wait_for_open_port(9190)
+      after = next_sequence()
+      assert after >= before + 1000000, f"the sequence went from {before} to {after}: a sequence that a client saw could name another event"
+      machine.wait_until_succeeds(shadow_has("vm-packed"), timeout=30)
+      # the receiver takes deliveries again, and a reader follows it
+      machine.wait_for_open_port(8180)
+      machine.wait_until_succeeds("test $(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8180/health) = 200", timeout=60)
+      assert through_nginx("vm-after-crash") == "200"
+      machine.wait_until_succeeds(shadow_has("vm-after-crash"), timeout=30)
+      failed = machine.succeed("systemctl list-units 'octoflow-rs-*' --state=failed --no-legend | wc -l").strip()
+      assert failed == "0", "a shadow unit failed after the power loss"
+
+    def archive_metric(name):
+      return int(machine.succeed(f"curl -sf http://127.0.0.1:9192/metrics | awk '/^octoflow_archive_{name} /{{v=$2}} END{{print v+0}}'").strip())
+
+    with subtest("the units go on when the owner of the data directory is set back"):
+      machine.wait_for_unit("octoflow-rs-archive.service")
+      machine.wait_until_succeeds("curl -sf http://127.0.0.1:9192/metrics | grep -q '^octoflow_archive_files_waiting 0'", timeout=60)
+      failures = archive_metric("failures_total")
+      # what a tool that keeps the directory across boots does at each
+      # activation, while the units run
+      machine.succeed("chown root:root /var/lib/private/octoflow-rs && chmod 755 /var/lib/private/octoflow-rs")
+      uploaded = archive_metric("files_uploaded_total")
+      assert through_nginx("vm-owner") == "200"
+      machine.wait_until_succeeds(shadow_has("vm-owner"), timeout=30)
+      machine.wait_until_succeeds(
+        f"test $(curl -sf http://127.0.0.1:9192/metrics | awk '/^octoflow_archive_files_uploaded_total /{{print $2}}') -gt {uploaded} "
+        "&& curl -sf http://127.0.0.1:9192/metrics | grep -q '^octoflow_archive_files_waiting 0'",
+        timeout=60,
+      )
+      assert archive_metric("failures_total") == failures, "the backup failed after the owner of the data directory changed"
+      assert machine.succeed(f"{rs} compact --day $(date -u +%F)").count("daily=written") == 1
   '';
 }

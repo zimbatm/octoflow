@@ -24,7 +24,7 @@ use tokio_stream::wrappers::ReceiverStream;
 const MAX_CLIENTS: usize = 1000;
 // a chunk of the replay is in memory at once, and a slow client holds
 // the frames of the channel: both are small because a payload is not
-const CHUNK: usize = 64;
+const CHUNK: usize = 16;
 const QUEUE: usize = 8;
 
 struct Api {

@@ -433,6 +433,9 @@ fn compare(data: &Path, margin_secs: i64, files: &[PathBuf]) -> Result<()> {
 fn main() -> Result<()> {
     let runtime = || {
         tokio::runtime::Builder::new_multi_thread()
+            // file reads of replays and appends to the log; the default of
+            // 512 threads is more memory than the units may use
+            .max_blocking_threads(64)
             .enable_all()
             .build()
     };
