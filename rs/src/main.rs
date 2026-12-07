@@ -185,6 +185,9 @@ fn digest(e: event::Event, mut f: event::Fields) -> Digest {
     // the archive has no number column
     f.number = 0;
     f.git_ref = String::new();
+    f.users.clear();
+    f.head_sha.clear();
+    f.prs.clear();
     Digest {
         id: e.id,
         event: e.event,

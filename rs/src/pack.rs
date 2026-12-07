@@ -44,6 +44,10 @@ pub fn schema() -> SchemaRef {
     fields.extend(AFTER.iter().map(|n| Field::new(*n, DataType::Utf8, false)));
     fields.push(Field::new("number", DataType::Int64, false));
     fields.push(Field::new("ref", DataType::Utf8, false));
+    // lists as text, "1,2,3": a reader of the file needs no list type
+    for name in ["users", "head_sha", "prs"] {
+        fields.push(Field::new(name, DataType::Utf8, false));
+    }
     Arc::new(Schema::new(fields))
 }
 
@@ -75,6 +79,10 @@ pub fn write_file(dir: &Path, events: &[Event]) -> Result<PathBuf> {
     fn text<'a>(n: usize, f: impl Fn(usize) -> &'a str) -> ArrayRef {
         Arc::new(StringArray::from_iter_values((0..n).map(f)))
     }
+    let lists: Vec<(String, String)> = fields
+        .iter()
+        .map(|f| (joined(&f.users), joined(&f.prs)))
+        .collect();
     let payloads: Vec<std::borrow::Cow<str>> = events
         .iter()
         .map(|e| String::from_utf8_lossy(&e.payload))
@@ -100,6 +108,9 @@ pub fn write_file(dir: &Path, events: &[Event]) -> Result<PathBuf> {
             fields.iter().map(|f| f.number as i64),
         )),
         text(events.len(), |i| &fields[i].git_ref),
+        text(events.len(), |i| &lists[i].0),
+        text(events.len(), |i| &fields[i].head_sha),
+        text(events.len(), |i| &lists[i].1),
     ];
     let batch = RecordBatch::try_new(schema(), columns)?;
 
@@ -162,6 +173,22 @@ fn times(batch: &RecordBatch) -> Result<Vec<i64>> {
         .downcast_ref::<Int64Array>()
         .context("received_at is not a time")?;
     Ok(a.values().to_vec())
+}
+
+fn joined<T: ToString>(list: &[T]) -> String {
+    list.iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn split<T: std::str::FromStr>(text: &str) -> Vec<T> {
+    text.split(',').filter_map(|p| p.parse().ok()).collect()
+}
+
+/// A column that files of an older version do not have.
+fn optional<'a>(batch: &'a RecordBatch, name: &str) -> Option<&'a StringArray> {
+    batch.column_by_name(name)?.as_any().downcast_ref()
 }
 
 fn refs(batch: &RecordBatch) -> Option<&StringArray> {
@@ -227,6 +254,11 @@ pub fn read_index(path: &Path) -> Result<Vec<IndexRow>> {
         let ts = times(&batch)?;
         let number = numbers(&batch);
         let git_ref = refs(&batch);
+        let (users, head_sha, prs) = (
+            optional(&batch, "users"),
+            optional(&batch, "head_sha"),
+            optional(&batch, "prs"),
+        );
         let (event, action) = (strings(&batch, "event")?, strings(&batch, "action")?);
         let (repo, org, sender) = (
             strings(&batch, "repository")?,
@@ -252,6 +284,9 @@ pub fn read_index(path: &Path) -> Result<Vec<IndexRow>> {
                     sender_id: sender_id.value(i).to_string(),
                     number: number.map_or(0, |n| n.value(i) as u64),
                     git_ref: git_ref.map_or(String::new(), |r| r.value(i).to_string()),
+                    users: users.map_or(Vec::new(), |c| split(c.value(i))),
+                    head_sha: head_sha.map_or(String::new(), |c| c.value(i).to_string()),
+                    prs: prs.map_or(Vec::new(), |c| split(c.value(i))),
                 },
             });
         }
@@ -298,6 +333,11 @@ pub fn scan(
         let ts = times(&batch)?;
         let number = numbers(&batch);
         let git_ref = refs(&batch);
+        let (users, head_sha, prs) = (
+            optional(&batch, "users"),
+            optional(&batch, "head_sha"),
+            optional(&batch, "prs"),
+        );
         let s = |name| strings(&batch, name);
         let (id, event, hook, inst, payload) = (
             s("id")?,
@@ -334,6 +374,9 @@ pub fn scan(
                 sender_id: sender_id.value(i).to_string(),
                 number: number.map_or(0, |n| n.value(i) as u64),
                 git_ref: git_ref.map_or(String::new(), |r| r.value(i).to_string()),
+                users: users.map_or(Vec::new(), |c| split(c.value(i))),
+                head_sha: head_sha.map_or(String::new(), |c| c.value(i).to_string()),
+                prs: prs.map_or(Vec::new(), |c| split(c.value(i))),
             };
             each(rows.map_or(done, |r| r[done]), e, f)?;
             done += 1;

@@ -2,7 +2,7 @@
 //! loads the packed files, follows the segments, and keeps one small
 //! entry per event in memory.
 
-use crate::event::{extract, is_issue_type, is_pr_type, Event, Fields};
+use crate::event::{extract, is_ci_type, is_issue_type, is_pr_type, Event, Fields};
 use crate::{pack, wal};
 use anyhow::Result;
 use std::collections::{HashMap, HashSet};
@@ -18,8 +18,6 @@ pub struct Entry {
     pub ts: i64,
     pub org: u64,
     pub repo: u64,
-    pub sender: u64,
-    pub number: u32,
     pub typ: u16,
     /// 0 when the event has no ref
     pub git_ref: u32,
@@ -43,7 +41,7 @@ impl Interner {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Thread {
     Pr,
     Issue,
@@ -64,8 +62,6 @@ pub struct Filter {
 struct Resolved {
     org: Option<u64>,
     repo: Option<u64>,
-    user: Option<u64>,
-    number: Option<u32>,
     types: Option<Vec<u16>>,
     refs: Option<Vec<u32>>,
 }
@@ -74,8 +70,6 @@ impl Resolved {
     fn matches(&self, e: &Entry) -> bool {
         self.org.is_none_or(|v| v == e.org)
             && self.repo.is_none_or(|v| v == e.repo)
-            && self.user.is_none_or(|v| v == e.sender)
-            && self.number.is_none_or(|v| v == e.number)
             && self.types.as_ref().is_none_or(|t| t.contains(&e.typ))
             && self.refs.as_ref().is_none_or(|r| r.contains(&e.git_ref))
     }
@@ -85,6 +79,8 @@ pub struct Live {
     pub entry: Entry,
     pub event: Event,
     pub fields: Fields,
+    /// the pull requests of the event: its own, or those of its commit
+    pub prs: Vec<u32>,
 }
 
 #[derive(Clone)]
@@ -111,6 +107,14 @@ struct Inner {
     parquet: Vec<(u64, u64, PathBuf)>,
     segments: Vec<Segment>,
     bad: HashSet<PathBuf>,
+    /// the sequences of the events that involve a user, rising
+    by_user: HashMap<u64, Vec<u64>>,
+    /// the sequences of a pull request or an issue of a repository
+    threads: HashMap<(Thread, u64, u32), Vec<u64>>,
+    /// the pull requests of a head commit, from their own events; a CI
+    /// event that names none finds its pull requests here
+    heads: HashMap<(u64, String), Vec<u32>>,
+    user_skip: Vec<String>,
 }
 
 impl Inner {
@@ -118,7 +122,9 @@ impl Inner {
         self.entries.last().map_or(0, |e| e.seq)
     }
 
-    fn add(&mut self, seq: u64, ts: i64, event: &str, f: &Fields) -> Entry {
+    /// Adds the event to the index and to the lists of its users and of
+    /// its thread. Returns its entry and its pull requests.
+    fn add(&mut self, seq: u64, ts: i64, event: &str, f: &Fields) -> (Entry, Vec<u32>) {
         let (org, repo, sender) = (
             f.organization_id.parse().unwrap_or(0),
             f.repository_id.parse().unwrap_or(0),
@@ -144,13 +150,85 @@ impl Inner {
             ts,
             org,
             repo,
-            sender,
-            number: f.number.min(u32::MAX as u64) as u32,
             typ: self.types.intern(event),
             git_ref,
         };
         self.entries.push(entry);
-        entry
+
+        if !self.user_skip.iter().any(|s| s == event) {
+            for user in &f.users {
+                self.by_user.entry(*user).or_default().push(seq);
+            }
+        }
+        let number = f.number.min(u32::MAX as u64) as u32;
+        let mut prs = Vec::new();
+        if is_pr_type(event) && number > 0 {
+            prs.push(number);
+            if !f.head_sha.is_empty() {
+                let of_head = self.heads.entry((repo, f.head_sha.clone())).or_default();
+                if !of_head.contains(&number) && of_head.len() < 16 {
+                    of_head.push(number);
+                }
+            }
+        } else if is_issue_type(event) && number > 0 {
+            self.threads
+                .entry((Thread::Issue, repo, number))
+                .or_default()
+                .push(seq);
+        } else if is_ci_type(event) {
+            // GitHub names the pull requests, unless they come from a fork;
+            // then the head commit finds them
+            prs = if f.prs.is_empty() {
+                self.heads
+                    .get(&(repo, f.head_sha.clone()))
+                    .cloned()
+                    .unwrap_or_default()
+            } else {
+                f.prs.clone()
+            };
+        }
+        for n in &prs {
+            self.threads
+                .entry((Thread::Pr, repo, *n))
+                .or_default()
+                .push(seq);
+        }
+        (entry, prs)
+    }
+
+    /// The list of the route, when it is the route of a user or of a
+    /// thread. An empty list is a route with no event yet.
+    fn list(&self, f: &Filter) -> Option<&[u64]> {
+        if let Some(user) = f.user {
+            return Some(self.by_user.get(&user).map_or(&[], Vec::as_slice));
+        }
+        let (thread, number) = f.thread?;
+        let key = (thread, f.repo.unwrap_or(0), number);
+        Some(self.threads.get(&key).map_or(&[], Vec::as_slice))
+    }
+
+    fn entry(&self, seq: u64) -> Option<&Entry> {
+        let i = self.entries.binary_search_by_key(&seq, |e| e.seq).ok()?;
+        self.entries.get(i)
+    }
+
+    /// After events entered out of order.
+    fn sort_lists(&mut self) {
+        for list in self.by_user.values_mut().chain(self.threads.values_mut()) {
+            list.sort_unstable();
+            list.dedup();
+        }
+    }
+
+    /// After the oldest events left the index.
+    fn trim_lists(&mut self) {
+        let oldest = self.entries.first().map_or(u64::MAX, |e| e.seq);
+        for list in self.by_user.values_mut().chain(self.threads.values_mut()) {
+            let gone = list.partition_point(|seq| *seq < oldest);
+            list.drain(..gone);
+        }
+        self.by_user.retain(|_, list| !list.is_empty());
+        self.threads.retain(|_, list| !list.is_empty());
     }
 
     /// A name without refs/ is a branch: a push carries refs/heads/main,
@@ -171,41 +249,17 @@ impl Inner {
     }
 
     fn resolve(&self, f: &Filter) -> Resolved {
-        let mut names: Vec<&str> = f.types.iter().map(String::as_str).collect();
-        if let Some((thread, _)) = f.thread {
-            let of_thread: fn(&str) -> bool = if thread == Thread::Pr {
-                is_pr_type
-            } else {
-                is_issue_type
-            };
-            if names.is_empty() {
-                names = self
-                    .types
-                    .names
-                    .iter()
-                    .map(String::as_str)
-                    .filter(|n| of_thread(n))
-                    .collect();
-                // no event of the thread yet: an empty list would mean all
-                names.push("");
-            } else {
-                names.retain(|n| of_thread(n));
-                names.push("");
-            }
-        }
         Resolved {
             org: f.org,
             repo: f.repo,
-            user: f.user,
-            number: f.thread.map(|t| t.1),
             refs: self.resolve_refs(&f.refs),
-            types: if names.is_empty() {
+            types: if f.types.is_empty() {
                 None
             } else {
                 Some(
-                    names
+                    f.types
                         .iter()
-                        .filter_map(|n| self.types.ids.get(*n).copied())
+                        .filter_map(|n| self.types.ids.get(n).copied())
                         .collect(),
                 )
             },
@@ -264,17 +318,24 @@ struct Following {
 pub struct Store {
     data: PathBuf,
     inner: RwLock<Inner>,
+    user_skip: Vec<String>,
     pub tx: broadcast::Sender<Msg>,
 }
 
 impl Store {
     /// Loads the packed files and starts to follow the segments.
-    pub fn open(data: &Path) -> Result<Arc<Self>> {
+    /// `user_skip`: event types that are on no user route, for example the
+    /// CI events, whose user is a bot.
+    pub fn open(data: &Path, user_skip: Vec<String>) -> Result<Arc<Self>> {
         std::fs::create_dir_all(wal::wal_dir(data))?;
         std::fs::create_dir_all(wal::parquet_dir(data))?;
         let store = Arc::new(Self {
             data: data.to_path_buf(),
-            inner: RwLock::new(Inner::default()),
+            inner: RwLock::new(Inner {
+                user_skip: user_skip.clone(),
+                ..Default::default()
+            }),
+            user_skip,
             tx: broadcast::channel(4096).0,
         });
         let started = Instant::now();
@@ -313,6 +374,7 @@ impl Store {
                 .entries
                 .retain(|e| !gone.iter().any(|g| g.0 <= e.seq && e.seq <= g.1));
             inner.entries.shrink_to_fit();
+            inner.trim_lists();
         }
         let mut added = false;
         for (first, last, path) in files {
@@ -348,6 +410,7 @@ impl Store {
             }
             if !rows.is_empty() && !in_order {
                 inner.entries.sort_by_key(|e| e.seq);
+                inner.sort_lists();
                 inner.entries.dedup_by_key(|e| e.seq);
             }
             let at = inner.parquet.partition_point(|p| p.0 < first);
@@ -373,12 +436,13 @@ impl Store {
                 return;
             }
         }
-        let entry = inner.add(event.seq, event.received_at_ms, &event.event, &fields);
+        let (entry, prs) = inner.add(event.seq, event.received_at_ms, &event.event, &fields);
         drop(inner);
         let _ = self.tx.send(Msg::Event(Arc::new(Live {
             entry,
             event,
             fields,
+            prs,
         })));
     }
 
@@ -504,8 +568,18 @@ impl Store {
         }
     }
 
-    pub fn matches(&self, f: &Filter, e: &Entry) -> bool {
-        self.inner.read().unwrap().resolve(f).matches(e)
+    /// Whether a new event is of the route. The lists of a user and of a
+    /// pull request are not asked: the event carries both.
+    pub fn matches_live(&self, f: &Filter, live: &Live) -> bool {
+        let kind = live.event.event.as_str();
+        let of_user = f.user.is_none_or(|u| {
+            live.fields.users.contains(&u) && !self.user_skip.iter().any(|s| s == kind)
+        });
+        let of_thread = f.thread.is_none_or(|(thread, n)| match thread {
+            Thread::Pr => live.prs.contains(&n),
+            Thread::Issue => is_issue_type(kind) && live.fields.number == n as u64,
+        });
+        of_user && of_thread && self.inner.read().unwrap().resolve(f).matches(&live.entry)
     }
 
     /// Up to `limit` matching sequences after `after`, and the sequence
@@ -513,13 +587,29 @@ impl Store {
     pub fn next_matches(&self, f: &Filter, after: u64, limit: usize) -> (Vec<u64>, u64) {
         let inner = self.inner.read().unwrap();
         let r = inner.resolve(f);
-        let start = inner.entries.partition_point(|e| e.seq <= after);
         let mut out = Vec::new();
-        for e in &inner.entries[start..] {
+        let mut take = |e: &Entry| {
             if r.matches(e) {
                 out.push(e.seq);
-                if out.len() == limit {
-                    return (out, e.seq);
+            }
+            out.len() == limit
+        };
+        match inner.list(f) {
+            // the route of a user or of a thread has its own list
+            Some(list) => {
+                let start = list.partition_point(|seq| *seq <= after);
+                for seq in &list[start..] {
+                    if inner.entry(*seq).is_some_and(&mut take) {
+                        return (out, *seq);
+                    }
+                }
+            }
+            None => {
+                let start = inner.entries.partition_point(|e| e.seq <= after);
+                for e in &inner.entries[start..] {
+                    if take(e) {
+                        return (out, e.seq);
+                    }
                 }
             }
         }
@@ -534,11 +624,25 @@ impl Store {
         }
         let r = inner.resolve(f);
         let mut left = n;
-        for e in inner.entries.iter().rev() {
+        let mut nth = |e: &Entry| {
             if r.matches(e) {
                 left -= 1;
-                if left == 0 {
-                    return e.seq - 1;
+            }
+            left == 0
+        };
+        match inner.list(f) {
+            Some(list) => {
+                for seq in list.iter().rev() {
+                    if inner.entry(*seq).is_some_and(&mut nth) {
+                        return seq - 1;
+                    }
+                }
+            }
+            None => {
+                for e in inner.entries.iter().rev() {
+                    if nth(e) {
+                        return e.seq - 1;
+                    }
                 }
             }
         }
@@ -674,7 +778,7 @@ mod tests {
             w.append(sample(n)).unwrap();
         }
 
-        let store = Store::open(dir.path()).unwrap();
+        let store = Store::open(dir.path(), Vec::new()).unwrap();
         let mut rx = store.tx.subscribe();
         wait_for(&store, 150);
 
@@ -746,7 +850,7 @@ mod tests {
         // is not there yet: it can only see the second segment
         let hidden = dir.path().join("early.hidden");
         std::fs::rename(&early, &hidden).unwrap();
-        let store = Store::open(dir.path()).unwrap();
+        let store = Store::open(dir.path(), Vec::new()).unwrap();
         wait_for(&store, 2);
         assert_eq!(all(&store), vec![2]);
 
@@ -781,7 +885,7 @@ mod tests {
             .write_all_at(b"XXXX", second + 40)
             .unwrap();
 
-        let store = Store::open(dir.path()).unwrap();
+        let store = Store::open(dir.path(), Vec::new()).unwrap();
         wait_for(&store, 1);
         let seg = rotated(&mut w);
         w.append(sample(3)).unwrap();
@@ -800,7 +904,7 @@ mod tests {
     fn a_segment_that_the_writer_made_again_is_followed() {
         let dir = tempfile::tempdir().unwrap();
         let mut w = Writer::open(dir.path()).unwrap();
-        let store = Store::open(dir.path()).unwrap();
+        let store = Store::open(dir.path(), Vec::new()).unwrap();
         std::thread::sleep(Duration::from_millis(400));
         // a restart of the writer: the empty segment goes and comes back
         w.close().unwrap();
@@ -821,7 +925,7 @@ mod tests {
             let seg = rotated(&mut w);
             files.push(pack::pack_segment(dir.path(), &seg).unwrap().unwrap());
         }
-        let store = Store::open(dir.path()).unwrap();
+        let store = Store::open(dir.path(), Vec::new()).unwrap();
         assert_eq!(all(&store), vec![1, 2, 3, 4, 5, 6]);
 
         std::fs::remove_file(&files[0]).unwrap();
@@ -856,7 +960,7 @@ mod tests {
         pack::pack_segment(dir.path(), &seg).unwrap();
         w.append(event("create", "nixos-unstable")).unwrap();
         w.append(sample(1)).unwrap();
-        let store = Store::open(dir.path()).unwrap();
+        let store = Store::open(dir.path(), Vec::new()).unwrap();
         wait_for(&store, 5);
 
         let refs = |list: &[&str]| Filter {
@@ -874,6 +978,63 @@ mod tests {
     }
 
     #[test]
+    fn a_ci_event_is_on_the_route_of_its_pull_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut w = Writer::open(dir.path()).unwrap();
+        let event = |kind: &str, payload: &str| Event {
+            event: kind.into(),
+            payload: payload.as_bytes().to_vec(),
+            ..sample(0)
+        };
+        let repo = r#""repository":{"id":7,"full_name":"o/r"}"#;
+        // 1: a pull request from a fork, with its head commit
+        w.append(event("pull_request", &format!(r#"{{{repo},"sender":{{"id":2}},"pull_request":{{"number":5,"user":{{"id":3}},"head":{{"sha":"abc"}}}}}}"#))).unwrap();
+        // 2: a CI event of that commit; GitHub names no pull request for a fork
+        w.append(event("check_run", &format!(r#"{{{repo},"sender":{{"id":9}},"check_run":{{"head_sha":"abc","pull_requests":[]}}}}"#))).unwrap();
+        // 3: a CI event that names its pull request
+        w.append(event("workflow_run", &format!(r#"{{{repo},"sender":{{"id":9}},"workflow_run":{{"head_sha":"zzz","pull_requests":[{{"number":5}}]}}}}"#))).unwrap();
+        // 4: a CI event of another commit, and 5: of another repository
+        w.append(event("status", &format!(r#"{{{repo},"sha":"other"}}"#)))
+            .unwrap();
+        w.append(event(
+            "check_run",
+            r#"{"repository":{"id":8},"check_run":{"head_sha":"abc"}}"#,
+        ))
+        .unwrap();
+        // packed: the links must come back from the file
+        let seg = rotated(&mut w);
+        pack::pack_segment(dir.path(), &seg).unwrap();
+        // 6: after the file, from the segment
+        w.append(event("status", &format!(r#"{{{repo},"sha":"abc"}}"#)))
+            .unwrap();
+        let store = Store::open(dir.path(), vec!["check_run".into()]).unwrap();
+        wait_for(&store, 6);
+
+        let pr = Filter {
+            repo: Some(7),
+            thread: Some((Thread::Pr, 5)),
+            ..Default::default()
+        };
+        assert_eq!(store.next_matches(&pr, 0, 100).0, vec![1, 2, 3, 6]);
+        assert_eq!(store.start_last(&pr, 2), 2);
+        let checks = Filter {
+            types: vec!["check_run".into()],
+            ..pr.clone()
+        };
+        assert_eq!(store.next_matches(&checks, 0, 100).0, vec![2]);
+
+        // the author is on the route of the user, and a type that is
+        // skipped is on none
+        let user = |id| Filter {
+            user: Some(id),
+            ..Default::default()
+        };
+        assert_eq!(store.next_matches(&user(3), 0, 100).0, vec![1]);
+        assert_eq!(store.next_matches(&user(9), 0, 100).0, vec![3]);
+        assert_eq!(store.next_matches(&user(4), 0, 100).0, Vec::<u64>::new());
+    }
+
+    #[test]
     fn a_file_that_cannot_be_read_does_not_stop_the_start() {
         let dir = tempfile::tempdir().unwrap();
         let mut w = Writer::open(dir.path()).unwrap();
@@ -885,7 +1046,7 @@ mod tests {
             b"not a parquet file",
         )
         .unwrap();
-        let store = Store::open(dir.path()).unwrap();
+        let store = Store::open(dir.path(), Vec::new()).unwrap();
         assert_eq!(all(&store), vec![1]);
     }
 }

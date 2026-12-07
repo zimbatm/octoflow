@@ -117,9 +117,6 @@ $ quint run handover.qnt --invariant=safe --max-steps=60 --max-samples=200000
 
 ## What the shadow does not do yet
 
-- The user route has only the events that the user sent. The services
-  also route by author, assignee and reviewer.
-- The pull request route has no CI events.
 
 - `refused` in `/status` has the deliveries that the shadow refused,
   not those of the receiver in front of GitHub.

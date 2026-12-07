@@ -286,7 +286,7 @@ async fn stream(
                             continue;
                         }
                         cursor = l.entry.seq;
-                        if store.matches(&filter, &l.entry)
+                        if store.matches_live(&filter, &l)
                             && wanted(l.entry.ts, &l.fields.action)
                             && tx
                                 .send(frame(
@@ -572,11 +572,17 @@ fn site_body(title: &str, intro: &str, streams: &str) -> Result<String> {
 
 pub async fn run(data: &std::path::Path, listen: &str, metrics_listen: String) -> Result<()> {
     let env = |name: &str| std::env::var(name).unwrap_or_default();
+    // the name of the Go services, so one setting is for both
+    let user_skip: Vec<String> = env("DISPATCH_USER_SKIP_EVENTS")
+        .split(',')
+        .filter(|t| !t.is_empty())
+        .map(str::to_string)
+        .collect();
     let title = Some(env("SITE_TITLE"))
         .filter(|t| !t.is_empty())
         .unwrap_or("Octoflow".into());
     let api = Arc::new(Api {
-        store: Store::open(data)?,
+        store: Store::open(data, user_skip)?,
         data: data.to_path_buf(),
         clients: AtomicUsize::new(0),
         site: site_body(&title, &env("SITE_INTRO"), &env("SITE_STREAMS"))?,
