@@ -24,6 +24,15 @@ pub fn parquet_dir(data: &Path) -> PathBuf {
     data.join("parquet")
 }
 
+/// The small files of the units: the position of the backup, the mark
+/// of a clean stop, the refused deliveries. Like the two directories of
+/// the events, the units make it at their first start and write only
+/// inside it. The top directory may then belong to another user: a tool
+/// that keeps the directory across boots can set its owner back while
+/// the units run.
+pub fn state_dir(data: &Path) -> PathBuf {
+    data.join("state")
+}
 pub fn segment_name(first_seq: u64) -> String {
     format!("{first_seq:020}.wal")
 }
@@ -237,7 +246,7 @@ pub fn read_segment(path: &Path) -> Result<Segment> {
 pub const UNCLEAN_JUMP: u64 = 1_000_000;
 
 fn clean_marker(data: &Path) -> PathBuf {
-    data.join("clean")
+    state_dir(data).join("clean")
 }
 
 pub struct Writer {
@@ -263,10 +272,28 @@ impl Writer {
         fs::create_dir_all(parquet_dir(data))?;
         let files = list_parquet(data)?;
         let segments = list_segments(data)?;
-        let mut clean = fs::remove_file(clean_marker(data)).is_ok();
+        fs::create_dir_all(state_dir(data))?;
+        // also where an older version left the mark
+        let old_place = fs::remove_file(data.join("clean")).is_ok();
+        if old_place {
+            // gone for good, as the mark in the state directory below
+            File::open(data)?.sync_all()?;
+        }
+        let mut clean = fs::remove_file(clean_marker(data)).is_ok() | old_place;
         let fresh = files.is_empty() && segments.is_empty();
+        // The mark is gone for good before the first delivery: if it came
+        // back after a power loss, the start would trust it and give the
+        // sequences of lost records to other events. Once per start, not
+        // on the path of a delivery.
+        File::open(state_dir(data))?.sync_all()?;
         let mut next_seq = files.last().map_or(1, |p| p.1 + 1);
-        let mut last_ts = 0;
+        // the time never goes back, also not behind the last packed event
+        // after a start with no segment
+        let mut last_ts = files
+            .last()
+            .and_then(|f| crate::pack::read_ids(&f.2).ok())
+            .and_then(|ids| ids.last().map(|row| row.1))
+            .unwrap_or(0);
         let mut closed = Vec::new();
         for (first, path) in segments {
             // the name of a segment is a promise too: an empty one after
@@ -507,6 +534,22 @@ mod tests {
     }
 
     #[test]
+    fn the_mark_of_a_clean_stop_counts_where_an_older_version_left_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut w = Writer::open(dir.path()).unwrap();
+        assert_eq!(w.append(sample(0)).unwrap(), 1);
+        w.close().unwrap();
+        drop(w);
+        fs::rename(clean_marker(dir.path()), dir.path().join("clean")).unwrap();
+        let mut w = Writer::open(dir.path()).unwrap();
+        assert_eq!(
+            w.append(sample(1)).unwrap(),
+            2,
+            "no jump after a clean stop"
+        );
+        assert!(!dir.path().join("clean").exists());
+    }
+    #[test]
     fn a_second_unclean_start_does_not_go_back_over_the_jump() {
         let dir = tempfile::tempdir().unwrap();
         let mut w = Writer::open(dir.path()).unwrap();
@@ -519,6 +562,44 @@ mod tests {
         drop(w);
         let mut w = Writer::open(dir.path()).unwrap();
         assert!(w.append(sample(1)).unwrap() >= jumped);
+    }
+
+    #[test]
+    fn any_damage_ends_a_segment_without_a_wrong_event() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut w = Writer::open(dir.path()).unwrap();
+        for n in 0..40 {
+            w.append(sample(n)).unwrap();
+        }
+        let good = read_segment(&w.path).unwrap().events;
+        let bytes = fs::read(&w.path).unwrap();
+        let copy = dir.path().join("copy.wal");
+        // a fixed walk over the file: flip, cut, or set a run of bytes
+        let mut state = 0x9e3779b97f4a7c15u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for _ in 0..2000 {
+            let mut damaged = bytes.clone();
+            let at = 8 + (next() as usize) % (damaged.len() - 8);
+            match next() % 3 {
+                0 => damaged[at] ^= 1 << (next() % 8),
+                1 => damaged.truncate(at),
+                _ => {
+                    let end = (at + 1 + (next() as usize) % 64).min(damaged.len());
+                    let fill = next() as u8;
+                    damaged[at..end].fill(fill);
+                }
+            }
+            fs::write(&copy, &damaged).unwrap();
+            let read = read_segment(&copy).unwrap();
+            // what comes back is a start of what was written, never another event
+            assert!(read.events.len() <= good.len());
+            assert_eq!(read.events, good[..read.events.len()]);
+        }
     }
 
     #[test]

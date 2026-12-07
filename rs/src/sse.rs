@@ -24,7 +24,7 @@ use tokio_stream::wrappers::ReceiverStream;
 const MAX_CLIENTS: usize = 1000;
 // a chunk of the replay is in memory at once, and a slow client holds
 // the frames of the channel: both are small because a payload is not
-const CHUNK: usize = 64;
+const CHUNK: usize = 16;
 const QUEUE: usize = 8;
 
 struct Api {
@@ -102,6 +102,19 @@ struct Client(Arc<Api>);
 impl Drop for Client {
     fn drop(&mut self) {
         self.0.clients.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Queues a frame for the client. False when the client left, or when
+/// the server stops: a client that does not read must not hold a stop.
+async fn send(
+    tx: &mpsc::Sender<Result<Frame, Infallible>>,
+    stop: &mut tokio::sync::watch::Receiver<bool>,
+    frame: Frame,
+) -> bool {
+    tokio::select! {
+        sent = tx.send(Ok(frame)) => sent.is_ok(),
+        _ = stop.changed() => false,
     }
 }
 
@@ -207,7 +220,7 @@ async fn stream(
             .retry(Duration::from_secs(5))
             .event("connected")
             .data(hello.to_string());
-        if tx.send(Ok(first)).await.is_err() {
+        if !send(&tx, &mut stop, first).await {
             return;
         }
         // the route as the Go server labels it: the kind, not the id
@@ -222,7 +235,7 @@ async fn stream(
         };
         let frame = |seq: u64, json: String| {
             metrics::inc("octoflow_sse_events_sent_total", &[("route", route)]);
-            Ok(Frame::default().id(seq.to_string()).data(json))
+            Frame::default().id(seq.to_string()).data(json)
         };
         let wanted = |ts: i64, action: &str| {
             not_before.is_none_or(|t| ts >= t)
@@ -237,10 +250,28 @@ async fn stream(
             let mut live = store.tx.subscribe();
             loop {
                 let (scan, f) = (store.clone(), filter.clone());
+                // held until the client has the chunk, see `Store::chunks`
+                let _chunk = if with_payload {
+                    tokio::select! {
+                        slot = store.chunks.clone().acquire_owned() => slot.ok(),
+                        _ = tx.closed() => return,
+                        _ = stop.changed() => return,
+                    }
+                } else {
+                    None
+                };
+                let Ok(share) = store.reads.clone().acquire_owned().await else {
+                    return;
+                };
                 let read = tokio::task::spawn_blocking(move || {
-                    let (seqs, reached) = scan.next_matches(&f, cursor, CHUNK);
-                    scan.fetch(&seqs)
-                        .map(|events| (events, reached, seqs.is_empty()))
+                    let _share = share;
+                    // without payloads a chunk is small in memory
+                    let chunk = if with_payload { CHUNK } else { 8 * CHUNK };
+                    let (seqs, reached) = scan.next_matches(&f, cursor, chunk);
+                    scan.fetch_some(&seqs, with_payload, crate::store::CHUNK_BYTES)
+                        .map(|(events, stopped)| {
+                            (events, stopped.unwrap_or(reached), seqs.is_empty())
+                        })
                 })
                 .await;
                 let (events, reached, done) = match read {
@@ -253,18 +284,18 @@ async fn stream(
                         let end = Frame::default()
                             .event("error")
                             .data(r#"{"error":"a stored event could not be read"}"#);
-                        let _ = tx.send(Ok(end)).await;
+                        send(&tx, &mut stop, end).await;
                         return;
                     }
                     Err(_) => return,
                 };
                 for (e, f) in events {
-                    if wanted(e.received_at_ms, &f.action)
-                        && tx
-                            .send(frame(e.seq, to_json(&e, &f, with_payload)))
-                            .await
-                            .is_err()
-                    {
+                    // a wipe took the event between the look at the index
+                    // and the read of the file
+                    if crate::pack::is_wiped(&e) || !wanted(e.received_at_ms, &f.action) {
+                        continue;
+                    }
+                    if !send(&tx, &mut stop, frame(e.seq, to_json(&e, &f, with_payload))).await {
                         return;
                     }
                 }
@@ -286,17 +317,11 @@ async fn stream(
                             continue;
                         }
                         cursor = l.entry.seq;
-                        if store.matches_live(&filter, &l)
-                            && wanted(l.entry.ts, &l.fields.action)
-                            && tx
-                                .send(frame(
-                                    l.entry.seq,
-                                    to_json(&l.event, &l.fields, with_payload),
-                                ))
-                                .await
-                                .is_err()
-                        {
-                            return;
+                        if store.matches_live(&filter, &l) && wanted(l.entry.ts, &l.fields.action) {
+                            let json = to_json(&l.event, &l.fields, with_payload);
+                            if !send(&tx, &mut stop, frame(l.entry.seq, json)).await {
+                                return;
+                            }
                         }
                     }
                     // behind, or the index grew without a message: read it again
@@ -570,6 +595,25 @@ fn site_body(title: &str, intro: &str, streams: &str) -> Result<String> {
     Ok(body.to_string())
 }
 
+/// Tells systemd that the unit is ready: the index is loaded and the port
+/// is open. Until then a deploy does not stop the other reader. Without
+/// systemd there is no socket to tell, and nothing happens.
+fn ready() {
+    use std::os::linux::net::SocketAddrExt;
+    use std::os::unix::net::{SocketAddr, UnixDatagram};
+    let Ok(path) = std::env::var("NOTIFY_SOCKET") else {
+        return;
+    };
+    let sent = UnixDatagram::unbound().and_then(|socket| match path.strip_prefix('@') {
+        // a name in the abstract namespace, not a file
+        Some(name) => socket.send_to_addr(b"READY=1", &SocketAddr::from_abstract_name(name)?),
+        None => socket.send_to(b"READY=1", &path),
+    });
+    if let Err(e) = sent {
+        eprintln!("serve: cannot tell systemd that the unit is ready: {e}");
+    }
+}
+
 pub async fn run(data: &std::path::Path, listen: &str, metrics_listen: String) -> Result<()> {
     let env = |name: &str| std::env::var(name).unwrap_or_default();
     // the name of the Go services, so one setting is for both
@@ -635,6 +679,7 @@ pub async fn run(data: &std::path::Path, listen: &str, metrics_listen: String) -
     let stopper = api_stop;
     let listener = listener(listen)?;
     eprintln!("serve: listening on {}", listener.local_addr()?);
+    ready();
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             shutdown().await;

@@ -13,12 +13,53 @@ services.octoflow.shadow.enable = true;
 | Unit | Command | Does |
 |---|---|---|
 | `octoflow-rs-ingest` | `octoflow-rs ingest` | receives a copy of each delivery, appends it to a log segment, packs closed segments into Parquet files |
-| `octoflow-rs-serve` | `octoflow-rs serve` | the SSE routes, from the files |
+| `octoflow-rs-serve`, `octoflow-rs-serve-2` | `octoflow-rs serve` | the SSE routes, from the files; two readers on two ports, so that one answers while the other starts again |
 | `octoflow-rs-archive` | `octoflow-rs archive` | uploads each Parquet file to `shadow.s3KeyPrefix`, removes files older than `shadow.retentionDays` from the disk |
 
 The three share only `/var/lib/octoflow-rs`. nginx sends the copy with
 `mirror` and drops the answer. It gives the shadow 1 second to connect
 and 2 seconds to answer.
+
+## Two readers
+
+The readers build the same index from the same files, so both give an
+event the same sequence. A client that loses its stream on one resumes
+on the other with `Last-Event-ID`.
+
+systemd stops every unit of a restart before it starts one, so a
+restart of both readers would leave a moment with none. A deploy
+restarts only the first reader. When that one is ready, with its index
+loaded, it starts the second one again, if the second one runs an older
+package or older settings. A crash of the first reader does not touch
+the second.
+
+Each unit has a memory limit, `shadow.memoryMax`, and no swap. Past it
+the kernel stops that unit and systemd starts it again. For a reader,
+the other one answers meanwhile.
+
+A reader takes about 50 bytes for each event in its index: 260 MB for
+30 days of nixpkgs. With 1,000 streams, 600 of them with a replay of
+1,000 events, and 500 live events in a second, it took 300 MB. At most
+4 reads of stored events run at a time, and at most 16 replays with
+payloads hold a chunk of about 4 MiB, so many clients that replay
+together wait for each other and do not add memory. A client that
+reads slowly holds its chunk meanwhile.
+
+The receiver keeps its socket through a deploy: systemd holds the
+deliveries until the new process takes them. Only a change of the
+socket unit itself closes it, for about a second.
+
+## Send the reads to the shadow
+
+`shadow.serveReads = true` makes nginx send the SSE API of `domain` to
+the two readers and no longer to the SSE server of the services. A
+reader that starts again refuses the connection, and nginx asks the
+other one.
+
+The event ids of the shadow are not the ids of the services. A client
+that comes back with a `Last-Event-ID` from before the switch starts at
+a wrong place, once. `shadow.serveReads = false` goes back, with the
+same effect.
 
 ## Compare
 
@@ -123,7 +164,7 @@ the units: `OCTOFLOW_DATA_DIR`, `S3_BUCKET`, `S3_ENDPOINT`, `AWS_REGION`,
 
 | Command | Does |
 |---|---|
-| `octoflow-rs compact [--day DATE \| --from DATE [--to DATE]] [--dry-run]` | writes `{S3_KEY_PREFIX}-daily/{YYYY-MM-DD}.parquet` from the packed files on the disk: the events received on that UTC day, sorted by time and then id, each id once, in the columns of the daily file of the services. Without a day, yesterday. A second run writes the same file. With `s3.daily.enable`, the timer `octoflow-rs-compact` runs it at `s3.daily.onCalendar` |
+| `octoflow-rs compact [--day DATE \| --from DATE [--to DATE]] [--dry-run]` | writes `{S3_KEY_PREFIX}-daily/{YYYY-MM-DD}.parquet` from the packed files on the disk: the events received on that UTC day, sorted by time and then id, each id once, in the columns of the daily file of the services. Without a day, yesterday and the days of the week before it that have no file. A second run writes the same file. With `s3.daily.enable`, the timer `octoflow-rs-compact` runs it at `s3.daily.onCalendar` |
 | `octoflow-rs restore [--from DATE] [--dry-run]` | downloads the packed files of the bucket that the disk does not have, for a host that lost its data directory. Stop `octoflow-rs-ingest` first: the command refuses a directory with log segments. The receiver then goes on after the last sequence of the files |
 | `octoflow-rs wipe [--id a,b] [--event a,b] [--repo ID] [--org ID] [--user ID] [--pr N] [--issue N] [--from DATE [--to DATE]] [--dry-run]` | removes the selected events from the packed files, from their objects in the bucket and from the daily files of their days. Every selector given must match, and one is required |
 
@@ -134,6 +175,18 @@ What a wipe does and does not do:
   resumes after a wiped sequence misses nothing.
 - `octoflow-rs-serve` sees the new file and takes the events out of its
   index; no restart is necessary.
+- For each file the object in the bucket changes first and the file on
+  the disk after it. A wipe that stops, for example when the bucket
+  does not answer, has changed nothing that a second run does not find
+  again; run it again until it ends without an error.
+- A day that has no event left has no daily file: the wipe removes it.
+- `compact`, `restore` and `wipe` take a lock on the data directory,
+  so one of them runs at a time. The backup sends no file and removes
+  none while one of them runs.
+- A wipe finds the events that are on the disk. For an event that only
+  the bucket still has, older than `shadow.retentionDays`, run `restore
+  --from` for its days into an empty directory, and the wipe on that
+  directory.
 - An event that is still in a log segment is not wiped. The command
   says how many there are and ends with an error; run it again after
   the segment is packed, five minutes at most.
@@ -153,3 +206,11 @@ What a wipe does and does not do:
 - `restore` gets the files of the shadow back. It does not read the
   archive of the Go services: the history before the shadow started is
   not in it.
+- Packed files that a version before the user and link columns wrote
+  do not have them. Their events are on the repository and organization
+  routes, and miss on the user routes and as CI events of a pull
+  request, until the files leave the disk. A new data directory at the
+  switch avoids it.
+- A CI event gets the pull requests of its head commit when it enters
+  the index. If its pull request event enters later, which only a
+  reader that was behind can see, the link comes with the next start.

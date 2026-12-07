@@ -121,6 +121,9 @@ enum Command {
             hide_env_values = true
         )]
         secret: String,
+        /// Deliveries in a second; without it, as fast as the receiver answers
+        #[arg(long)]
+        rate: Option<u32>,
         files: Vec<PathBuf>,
     },
     /// Write one Parquet file per UTC day to S3, from the packed files
@@ -203,7 +206,7 @@ enum Command {
     },
 }
 
-fn replay(to: &str, secret: &str, files: &[PathBuf]) -> Result<()> {
+fn replay(to: &str, secret: &str, rate: Option<u32>, files: &[PathBuf]) -> Result<()> {
     let mut conn = std::net::TcpStream::connect(to).with_context(|| format!("connect to {to}"))?;
     conn.set_nodelay(true)?;
     let started = std::time::Instant::now();
@@ -225,6 +228,10 @@ fn replay(to: &str, secret: &str, files: &[PathBuf]) -> Result<()> {
                 hex::encode(mac.finalize().into_bytes()),
                 e.payload.len()
             );
+            if let Some(rate) = rate {
+                let due = std::time::Duration::from_secs_f64(sent as f64 / rate as f64);
+                std::thread::sleep(due.saturating_sub(started.elapsed()));
+            }
             conn.write_all(head.as_bytes())?;
             conn.write_all(&e.payload)?;
             let status = read_response(&mut conn)?;
@@ -433,6 +440,9 @@ fn compare(data: &Path, margin_secs: i64, files: &[PathBuf]) -> Result<()> {
 fn main() -> Result<()> {
     let runtime = || {
         tokio::runtime::Builder::new_multi_thread()
+            // file reads of replays and appends to the log; the default of
+            // 512 threads is more memory than the units may use
+            .max_blocking_threads(64)
             .enable_all()
             .build()
     };
@@ -485,7 +495,12 @@ fn main() -> Result<()> {
             };
             runtime()?.block_on(archive::run(cfg))
         }
-        Command::Replay { to, secret, files } => replay(&to, &secret, &files),
+        Command::Replay {
+            to,
+            secret,
+            rate,
+            files,
+        } => replay(&to, &secret, rate, &files),
         Command::Compact {
             data_dir,
             bucket,
@@ -495,13 +510,15 @@ fn main() -> Result<()> {
             dry_run,
         } => {
             let last = to.unwrap_or_else(admin::yesterday);
+            let store = bucket.open()?;
+            let runtime = runtime()?;
             let days: Vec<chrono::NaiveDate> = match (day, from) {
                 (Some(day), _) => vec![day],
                 (None, Some(from)) => from.iter_days().take_while(|d| *d <= last).collect(),
-                (None, None) => vec![admin::yesterday()],
+                // the timer: also the days that it missed
+                (None, None) => runtime.block_on(admin::days_to_compact(&store, &bucket.daily())),
             };
-            let store = bucket.open()?;
-            runtime()?.block_on(admin::compact(
+            runtime.block_on(admin::compact(
                 &data_dir,
                 &store,
                 &bucket.daily(),

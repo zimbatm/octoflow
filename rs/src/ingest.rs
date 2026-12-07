@@ -34,6 +34,8 @@ struct Ingest {
     wal: Mutex<wal::Writer>,
     pack: Mutex<mpsc::Sender<PathBuf>>,
     known: Mutex<Known>,
+    /// the memory that the bodies of the requests may take at once, in KiB
+    budget: Arc<tokio::sync::Semaphore>,
 }
 
 /// The deliveries that are stored, to store none twice: GitHub sends a
@@ -51,6 +53,9 @@ struct Known {
 /// About three days of nixpkgs, which is how long GitHub keeps a delivery
 /// to send it again.
 const SEEN_LIMIT: usize = 600_000;
+
+/// 64 MiB, more than two deliveries of the largest size.
+const BODY_BUDGET_KIB: usize = 64 * 1024;
 
 impl Known {
     fn new(limit: usize) -> Self {
@@ -79,29 +84,30 @@ impl Known {
         self.now.insert(Self::key(id));
     }
 
-    /// The deliveries on disk, so a start does not forget them.
+    /// The deliveries on disk, so a start does not forget them. They are
+    /// added oldest first: when there are more than the sets hold, the
+    /// newest ones stay.
     fn load(data: &std::path::Path, pending: &[PathBuf], limit: usize) -> Result<Self> {
-        let mut known = Vec::new();
-        for path in pending {
-            known.extend(wal::read_segment(path)?.events.into_iter().map(|e| e.id));
-        }
-        // newest files first, until two sets are full
+        // the newest files first, until two sets are full
+        let mut packed = Vec::new();
         for (_, _, path) in wal::list_parquet(data)?.iter().rev() {
-            if known.len() >= 2 * limit {
+            if packed.len() >= 2 * limit {
                 break;
             }
             match pack::read_ids(path) {
-                Ok(ids) => {
-                    let mut ids: Vec<String> = ids.into_iter().map(|row| row.0).collect();
-                    ids.reverse();
-                    known.extend(ids);
-                }
+                Ok(ids) => packed.extend(ids.into_iter().rev().map(|row| row.0)),
                 Err(e) => eprintln!("ingest: {}: {e:#}", path.display()),
             }
         }
         let mut all = Self::new(limit);
-        for id in known.iter().rev() {
+        for id in packed.iter().rev() {
             all.add(id);
+        }
+        // the segments are newer than every file
+        for path in pending {
+            for event in wal::read_segment(path)?.events {
+                all.add(&event.id);
+            }
         }
         Ok(all)
     }
@@ -134,7 +140,7 @@ fn signature_ok(secret: &str, body: &[u8], header: &str) -> bool {
 /// A delivery that carried an event and did not get stored. /status
 /// counts these; the read side takes them from this file.
 pub fn refused_log(data: &std::path::Path) -> PathBuf {
-    data.join("refused.log")
+    wal::state_dir(data).join("refused.log")
 }
 
 fn refused(status: &str) -> bool {
@@ -157,6 +163,14 @@ async fn webhook(State(s): State<Arc<Ingest>>, request: Request) -> Response {
     let started = std::time::Instant::now();
     let (parts, body) = request.into_parts();
     let headers = parts.headers;
+    // a delivery waits for its share of the memory before its body is
+    // read, so many large ones at once cannot take more than the budget
+    let declared = head(&headers, "content-length")
+        .parse::<usize>()
+        .unwrap_or(s.cfg.max_payload)
+        .min(s.cfg.max_payload);
+    let share = (declared / 1024 + 1).min(BODY_BUDGET_KIB) as u32;
+    let share = s.budget.clone().acquire_many_owned(share).await.ok();
     let mut seen = Seen::default();
     let (status, code, message) = match s.before_body(&headers) {
         Some(early) => early,
@@ -171,6 +185,9 @@ async fn webhook(State(s): State<Arc<Ingest>>, request: Request) -> Response {
                 let (s2, h2) = (s.clone(), headers.clone());
                 // the append waits for the disk; it must not hold a worker
                 tokio::task::spawn_blocking(move || {
+                    // the share goes when the body goes, not when the
+                    // request does: a sender that left must not free it
+                    let _share = share;
                     let mut seen = Seen::default();
                     let outcome = s2.receive(&h2, &body, &mut seen);
                     (outcome, seen)
@@ -389,6 +406,12 @@ pub async fn run(cfg: Config) -> Result<()> {
         anyhow::bail!("WEBHOOK_SECRET is not set; set WEBHOOK_ALLOW_UNSIGNED=true to accept unsigned deliveries");
     }
     let mut writer = wal::Writer::open(&cfg.data)?;
+    // what a packer that was killed left behind
+    for entry in std::fs::read_dir(wal::parquet_dir(&cfg.data))?.flatten() {
+        if entry.file_name().to_string_lossy().starts_with(".tmp-") {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
     eprintln!(
         "ingest: next sequence {}, {} segments to pack",
         writer.next_seq,
@@ -430,6 +453,7 @@ pub async fn run(cfg: Config) -> Result<()> {
         cfg,
         wal: Mutex::new(writer),
         known: Mutex::new(known),
+        budget: Arc::new(tokio::sync::Semaphore::new(BODY_BUDGET_KIB)),
         pack: Mutex::new(tx),
     });
 

@@ -23,19 +23,21 @@ pub struct Config {
 }
 
 fn cursor_path(data: &Path) -> PathBuf {
-    data.join("archive.cursor")
+    wal::state_dir(data).join("archive.cursor")
 }
 
 /// The last sequence that is in the bucket.
 pub fn read_cursor(data: &Path) -> u64 {
-    fs::read_to_string(cursor_path(data))
-        .ok()
-        .and_then(|s| s.trim().parse().ok())
+    // the second place is where an older version kept it
+    [cursor_path(data), data.join("archive.cursor")]
+        .iter()
+        .find_map(|path| fs::read_to_string(path).ok()?.trim().parse().ok())
         .unwrap_or(0)
 }
 
 pub fn write_cursor(data: &Path, last: u64) -> Result<()> {
-    let tmp = data.join(".archive.cursor.tmp");
+    fs::create_dir_all(wal::state_dir(data))?;
+    let tmp = wal::state_dir(data).join(".archive.cursor.tmp");
     fs::write(&tmp, last.to_string())?;
     fs::File::open(&tmp)?.sync_all()?;
     fs::rename(&tmp, cursor_path(data))?;
@@ -85,6 +87,11 @@ pub async fn pass(cfg: &Config, store: &dyn ObjectStore) -> Result<()> {
         if *last <= cursor {
             continue;
         }
+        // A wipe changes the object first and the file after it. A file
+        // that is read between the two would put the old object back.
+        let Some(_no_command) = crate::admin::shared_lock(&cfg.data)? else {
+            return Ok(());
+        };
         let key = key_of(path, &cfg.prefix)?;
         let bytes = fs::read(path)?;
         let size = bytes.len();
@@ -98,7 +105,9 @@ pub async fn pass(cfg: &Config, store: &dyn ObjectStore) -> Result<()> {
         cursor = *last;
         eprintln!("archive: {key} ({size} bytes)");
     }
-    if cfg.retention_days > 0 {
+    // a command reads the files: none goes away under it
+    let no_command = crate::admin::shared_lock(&cfg.data)?;
+    if cfg.retention_days > 0 && no_command.is_some() {
         let keep = Duration::from_secs(cfg.retention_days * 86400);
         // oldest first, and stop at the first file that stays, so the
         // files on disk are one range without a hole. The newest file
@@ -142,16 +151,24 @@ pub async fn run(cfg: Config) -> Result<()> {
     });
     metrics::serve(cfg.metrics_listen.clone()).await?;
     let mut stop = std::pin::pin!(crate::ingest::shutdown());
+    let mut failures = 0u32;
     loop {
-        if let Err(e) = pass(&cfg, &store).await {
-            metrics::inc("octoflow_archive_failures_total", &[]);
-            // the storage answers an error with a page of XML
-            let text = format!("{e:#}");
-            eprintln!("archive: {}", text.lines().next().unwrap_or_default());
+        match pass(&cfg, &store).await {
+            Ok(()) => failures = 0,
+            Err(e) => {
+                failures += 1;
+                metrics::inc("octoflow_archive_failures_total", &[]);
+                // the storage answers an error with a page of XML
+                let text = format!("{e:#}");
+                eprintln!("archive: {}", text.lines().next().unwrap_or_default());
+            }
         }
+        // a pass that fails may have sent a file before it failed: wait
+        // longer each time, up to 5 minutes, and not send it every 10 seconds
+        let wait = Duration::from_secs((10u64 << failures.min(5)).min(300));
         tokio::select! {
             _ = &mut stop => return Ok(()),
-            _ = tokio::time::sleep(Duration::from_secs(10)) => {}
+            _ = tokio::time::sleep(wait) => {}
         }
     }
 }
@@ -163,6 +180,15 @@ mod tests {
     use crate::wal::{rotated, sample, Writer};
     use futures_util::TryStreamExt;
     use object_store::memory::InMemory;
+    #[test]
+    fn the_position_counts_where_an_older_version_left_it() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("archive.cursor"), "41\n").unwrap();
+        assert_eq!(read_cursor(dir.path()), 41);
+        // the new place wins as soon as it has a position
+        write_cursor(dir.path(), 57).unwrap();
+        assert_eq!(read_cursor(dir.path()), 57);
+    }
 
     fn packed(dir: &Path, w: &mut Writer, n: u64) -> PathBuf {
         w.append(sample(n)).unwrap();

@@ -9,9 +9,12 @@ use arrow_array::{
     Array, ArrayRef, Int64Array, RecordBatch, StringArray, TimestampMillisecondArray,
 };
 use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
-use parquet::arrow::arrow_reader::{ParquetRecordBatchReaderBuilder, RowSelection, RowSelector};
+use parquet::arrow::arrow_reader::{
+    ArrowReaderOptions, ParquetRecordBatchReaderBuilder, RowSelection, RowSelector,
+};
 use parquet::arrow::{ArrowWriter, ProjectionMask};
 use parquet::basic::{Compression, ZstdLevel};
+use parquet::file::metadata::PageIndexPolicy;
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use parquet::schema::types::ColumnPath;
 use std::fs::{self, File};
@@ -66,63 +69,125 @@ fn props() -> WriterProperties {
     b.build()
 }
 
-/// Writes the events as one file, atomically. Events whose payload is
-/// not JSON get empty routing fields: the receiver refuses those, so
-/// this is a file from another writer.
-pub fn write_file(dir: &Path, events: &[Event]) -> Result<PathBuf> {
-    let first = events.first().context("no event to pack")?.seq;
-    let last = events.last().unwrap().seq;
-    let fields: Vec<Fields> = events
-        .iter()
-        .map(|e| extract(&e.event, &e.payload).unwrap_or_default())
-        .collect();
-    fn text<'a>(n: usize, f: impl Fn(usize) -> &'a str) -> ArrayRef {
-        Arc::new(StringArray::from_iter_values((0..n).map(f)))
-    }
-    let lists: Vec<(String, String)> = fields
-        .iter()
-        .map(|f| (joined(&f.users), joined(&f.prs)))
-        .collect();
-    let payloads: Vec<std::borrow::Cow<str>> = events
-        .iter()
-        .map(|e| String::from_utf8_lossy(&e.payload))
-        .collect();
-    let columns: Vec<ArrayRef> = vec![
-        text(events.len(), |i| &events[i].id),
-        text(events.len(), |i| &events[i].event),
-        text(events.len(), |i| &events[i].hook_id),
-        text(events.len(), |i| &events[i].hook_installation),
-        Arc::new(TimestampMillisecondArray::from_iter_values(
-            events.iter().map(|e| e.received_at_ms),
-        )),
-        text(events.len(), |i| &payloads[i]),
-        text(events.len(), |i| &fields[i].repository),
-        text(events.len(), |i| &fields[i].organization),
-        text(events.len(), |i| &fields[i].sender),
-        text(events.len(), |i| &fields[i].action),
-        text(events.len(), |i| &fields[i].organization_id),
-        text(events.len(), |i| &fields[i].repository_id),
-        text(events.len(), |i| &fields[i].sender_id),
-        text(events.len(), |_| ""),
-        Arc::new(Int64Array::from_iter_values(
-            fields.iter().map(|f| f.number as i64),
-        )),
-        text(events.len(), |i| &fields[i].git_ref),
-        text(events.len(), |i| &lists[i].0),
-        text(events.len(), |i| &fields[i].head_sha),
-        text(events.len(), |i| &lists[i].1),
-    ];
-    let batch = RecordBatch::try_new(schema(), columns)?;
+/// Writes a packed file in parts, so that a segment of any size takes
+/// the memory of one part. The file gets its name, which has its last
+/// sequence, when it is complete.
+pub struct FileWriter {
+    writer: ArrowWriter<File>,
+    dir: PathBuf,
+    tmp: PathBuf,
+    span: Option<(u64, u64)>,
+}
 
-    let name = wal::parquet_name(first, last);
-    let tmp = dir.join(format!(".tmp-{name}"));
-    let path = dir.join(name);
-    let mut w = ArrowWriter::try_new(File::create(&tmp)?, schema(), Some(props()))?;
-    w.write(&batch)?;
-    w.into_inner()?.sync_all()?;
-    fs::rename(&tmp, &path)?;
-    File::open(dir)?.sync_all()?;
-    Ok(path)
+impl FileWriter {
+    pub fn create(dir: &Path) -> Result<Self> {
+        // one packer per directory, and a wipe that runs beside it
+        let tmp = dir.join(format!(".tmp-{}.parquet", std::process::id()));
+        let writer = ArrowWriter::try_new(File::create(&tmp)?, schema(), Some(props()))?;
+        Ok(Self {
+            writer,
+            dir: dir.to_path_buf(),
+            tmp,
+            span: None,
+        })
+    }
+
+    /// Adds the events, which follow those of the call before. Events
+    /// whose payload is not JSON get empty routing fields: the receiver
+    /// refuses those, so this is a file from another writer.
+    pub fn write(&mut self, events: &[Event]) -> Result<()> {
+        let (Some(first), Some(last)) = (events.first(), events.last()) else {
+            return Ok(());
+        };
+        self.span = Some((self.span.map_or(first.seq, |s| s.0), last.seq));
+        let fields: Vec<Fields> = events
+            .iter()
+            .map(|e| extract(&e.event, &e.payload).unwrap_or_default())
+            .collect();
+        fn text<'a>(n: usize, f: impl Fn(usize) -> &'a str) -> ArrayRef {
+            Arc::new(StringArray::from_iter_values((0..n).map(f)))
+        }
+        let lists: Vec<(String, String)> = fields
+            .iter()
+            .map(|f| (joined(&f.users), joined(&f.prs)))
+            .collect();
+        let payloads: Vec<std::borrow::Cow<str>> = events
+            .iter()
+            .map(|e| String::from_utf8_lossy(&e.payload))
+            .collect();
+        let columns: Vec<ArrayRef> = vec![
+            text(events.len(), |i| &events[i].id),
+            text(events.len(), |i| &events[i].event),
+            text(events.len(), |i| &events[i].hook_id),
+            text(events.len(), |i| &events[i].hook_installation),
+            Arc::new(TimestampMillisecondArray::from_iter_values(
+                events.iter().map(|e| e.received_at_ms),
+            )),
+            text(events.len(), |i| &payloads[i]),
+            text(events.len(), |i| &fields[i].repository),
+            text(events.len(), |i| &fields[i].organization),
+            text(events.len(), |i| &fields[i].sender),
+            text(events.len(), |i| &fields[i].action),
+            text(events.len(), |i| &fields[i].organization_id),
+            text(events.len(), |i| &fields[i].repository_id),
+            text(events.len(), |i| &fields[i].sender_id),
+            text(events.len(), |_| ""),
+            Arc::new(Int64Array::from_iter_values(
+                fields.iter().map(|f| f.number as i64),
+            )),
+            text(events.len(), |i| &fields[i].git_ref),
+            text(events.len(), |i| &lists[i].0),
+            text(events.len(), |i| &fields[i].head_sha),
+            text(events.len(), |i| &lists[i].1),
+        ];
+        self.writer
+            .write(&RecordBatch::try_new(schema(), columns)?)?;
+        // the writer keeps a row group in memory until it has its rows;
+        // with large payloads that is too much
+        if self.writer.in_progress_size() > PART_BYTES {
+            self.writer.flush()?;
+        }
+        Ok(())
+    }
+
+    /// Makes the file durable under its temporary name, and says which
+    /// name it gets. `None` when no event was written. For a caller that
+    /// has something to do between the two, as a wipe has.
+    pub fn finish_unnamed(self) -> Result<Option<(PathBuf, PathBuf)>> {
+        let Some((first, last)) = self.span else {
+            drop(self.writer);
+            fs::remove_file(&self.tmp)?;
+            return Ok(None);
+        };
+        self.writer.into_inner()?.sync_all()?;
+        Ok(Some((
+            self.tmp,
+            self.dir.join(wal::parquet_name(first, last)),
+        )))
+    }
+
+    /// Makes the file durable and gives it its name. `None` when no
+    /// event was written.
+    pub fn finish(self) -> Result<Option<PathBuf>> {
+        let dir = self.dir.clone();
+        let Some((tmp, path)) = self.finish_unnamed()? else {
+            return Ok(None);
+        };
+        fs::rename(&tmp, &path)?;
+        File::open(&dir)?.sync_all()?;
+        Ok(Some(path))
+    }
+}
+
+/// The payload bytes that the packer holds at once.
+const PART_BYTES: usize = 8 << 20;
+
+/// Writes the events as one file, atomically.
+#[cfg(test)]
+pub fn write_file(dir: &Path, events: &[Event]) -> Result<PathBuf> {
+    let mut writer = FileWriter::create(dir)?;
+    writer.write(events)?;
+    writer.finish()?.context("no event to pack")
 }
 
 /// Packs one closed segment and removes it. The packed file is durable
@@ -130,21 +195,37 @@ pub fn write_file(dir: &Path, events: &[Event]) -> Result<PathBuf> {
 /// under another name: its readable start is packed, and the rest may
 /// still be worth a look.
 pub fn pack_segment(data: &Path, segment: &Path) -> Result<Option<PathBuf>> {
-    let read = wal::read_segment(segment)?;
-    let out = if read.events.is_empty() {
-        None
-    } else {
-        Some(write_file(&wal::parquet_dir(data), &read.events)?)
+    let mut reader = wal::SegmentReader::open(segment)?;
+    let mut writer = FileWriter::create(&wal::parquet_dir(data))?;
+    let mut part: Vec<Event> = Vec::new();
+    let (mut bytes, mut packed) = (0, 0);
+    let damage = loop {
+        match reader.next() {
+            Ok(Some((_, event))) => {
+                bytes += event.payload.len();
+                part.push(event);
+                if bytes >= PART_BYTES || part.len() >= 1024 {
+                    writer.write(&part)?;
+                    packed += part.len();
+                    part.clear();
+                    bytes = 0;
+                }
+            }
+            Ok(None) => break None,
+            Err(e) => break Some(format!("{e:#}")),
+        }
     };
-    match read.damage {
+    writer.write(&part)?;
+    packed += part.len();
+    let out = writer.finish()?;
+    match damage {
         None => fs::remove_file(segment)?,
         Some(why) => {
             let kept = segment.with_extension("damaged");
             fs::rename(segment, &kept)?;
             eprintln!(
-                "pack: {why} in {}; {} records before it are packed, the rest is lost",
-                kept.display(),
-                read.events.len()
+                "pack: {why} in {}; {packed} records before it are packed, the rest is lost",
+                kept.display()
             );
         }
     }
@@ -295,9 +376,14 @@ pub fn read_index(path: &Path) -> Result<Vec<IndexRow>> {
 }
 
 /// The rows at the given positions, which must rise.
-pub fn read_rows(path: &Path, first_seq: u64, rows: &[usize]) -> Result<Vec<(Event, Fields)>> {
+pub fn read_rows(
+    path: &Path,
+    first_seq: u64,
+    rows: &[usize],
+    payload: bool,
+) -> Result<Vec<(Event, Fields)>> {
     let mut out = Vec::with_capacity(rows.len());
-    scan(path, Some(rows), &mut |row, mut e, f| {
+    scan_columns(path, Some(rows), payload, &mut |row, mut e, f| {
         e.seq = first_seq + row as u64;
         out.push((e, f));
         Ok(())
@@ -313,8 +399,36 @@ pub fn scan(
     rows: Option<&[usize]>,
     each: &mut dyn FnMut(usize, Event, Fields) -> Result<()>,
 ) -> Result<()> {
+    scan_columns(path, rows, true, each)
+}
+
+/// As `scan`. Without `payload` the events come with an empty payload,
+/// and the file is read without its largest column.
+pub fn scan_columns(
+    path: &Path,
+    rows: Option<&[usize]>,
+    payload: bool,
+    each: &mut dyn FnMut(usize, Event, Fields) -> Result<()>,
+) -> Result<()> {
+    // with the page index a read of some rows takes the pages of those
+    // rows, and not the row group
+    let policy = if rows.is_some() {
+        PageIndexPolicy::Optional
+    } else {
+        PageIndexPolicy::Skip
+    };
+    let options = ArrowReaderOptions::new().with_page_index_policy(policy);
     let mut builder =
-        ParquetRecordBatchReaderBuilder::try_new(File::open(path)?)?.with_batch_size(256);
+        ParquetRecordBatchReaderBuilder::try_new_with_options(File::open(path)?, options)?
+            .with_batch_size(256);
+    if !payload {
+        let schema = builder.parquet_schema();
+        let keep: Vec<usize> = (0..schema.num_columns())
+            .filter(|i| schema.column(*i).name() != "payload")
+            .collect();
+        let mask = ProjectionMask::leaves(schema, keep);
+        builder = builder.with_projection(mask);
+    }
     if let Some(rows) = rows {
         let mut selectors = Vec::new();
         let mut at = 0;
@@ -344,7 +458,7 @@ pub fn scan(
             s("event")?,
             s("hook_id")?,
             s("hook_installation")?,
-            s("payload")?,
+            optional(&batch, "payload"),
         );
         let (repo, org, sender, action) = (
             s("repository")?,
@@ -362,7 +476,7 @@ pub fn scan(
                 event: event.value(i).to_string(),
                 hook_id: hook.value(i).to_string(),
                 hook_installation: inst.value(i).to_string(),
-                payload: payload.value(i).as_bytes().to_vec(),
+                payload: payload.map_or(Vec::new(), |p| p.value(i).as_bytes().to_vec()),
             };
             let f = Fields {
                 action: action.value(i).to_string(),
@@ -519,7 +633,7 @@ mod tests {
         assert_eq!(index[1].fields.number, 0);
         assert_eq!(index[7].fields.repository_id, "11");
 
-        let rows = read_rows(&path, 1, &[0, 1500, 2999]).unwrap();
+        let rows = read_rows(&path, 1, &[0, 1500, 2999], true).unwrap();
         assert_eq!(rows.len(), 3);
         for (e, f) in &rows {
             let want = &sent[(e.seq - 1) as usize];
@@ -528,6 +642,15 @@ mod tests {
                 (&want.id, &want.payload, want.received_at_ms)
             );
             assert_eq!(f, &extract(&e.event, &e.payload).unwrap());
+        }
+
+        // without the payload column: the same rows and fields
+        let light = read_rows(&path, 1, &[0, 1500, 2999], false).unwrap();
+        assert_eq!(light.len(), 3);
+        for ((e, f), (full, full_f)) in light.iter().zip(&rows) {
+            assert!(e.payload.is_empty());
+            assert_eq!((e.seq, &e.id, &e.event), (full.seq, &full.id, &full.event));
+            assert_eq!(f, full_f);
         }
         let mut n = 0;
         scan(&path, None, &mut |row, _, _| {

@@ -11,9 +11,10 @@ use chrono::NaiveDate;
 use futures_util::TryStreamExt;
 use object_store::path::Path as Key;
 use object_store::{ObjectStore, ObjectStoreExt};
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
-use std::path::Path;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 
 fn day_start(day: NaiveDate) -> i64 {
     day.and_hms_opt(0, 0, 0)
@@ -32,10 +33,75 @@ pub fn yesterday() -> NaiveDate {
     chrono::Utc::now().date_naive() - chrono::Days::new(1)
 }
 
+/// One of these commands at a time on a data directory: two daily files
+/// of one day, or a wipe and the timer, would write over each other.
+/// The lock goes when the file closes.
+fn lock(data: &Path) -> Result<fs::File> {
+    let file = lock_file(data)?;
+    file.lock()?;
+    Ok(file)
+}
+
+fn lock_file(data: &Path) -> Result<fs::File> {
+    fs::create_dir_all(wal::state_dir(data))?;
+    let path = wal::state_dir(data).join("commands.lock");
+    // only to read: the file may be of another user, of the one who ran
+    // a command by hand
+    match fs::File::open(&path) {
+        Ok(file) => Ok(file),
+        Err(_) => Ok(fs::File::create(&path)?),
+    }
+}
+
+/// For the backup, while it sends one file: no command changes a file
+/// meanwhile. `None` when a command runs; the backup comes back later.
+pub fn shared_lock(data: &Path) -> Result<Option<fs::File>> {
+    let file = lock_file(data)?;
+    match file.try_lock_shared() {
+        Ok(()) => Ok(Some(file)),
+        Err(fs::TryLockError::WouldBlock) => Ok(None),
+        Err(fs::TryLockError::Error(e)) => Err(e.into()),
+    }
+}
+
+fn daily_key(daily: &str, day: NaiveDate) -> Key {
+    Key::from(format!("{daily}/{day}.parquet"))
+}
+
+/// Yesterday, and the days of the week before it that have no daily
+/// file: a timer that missed some days catches up.
+pub async fn days_to_compact(store: &dyn ObjectStore, daily: &str) -> Vec<NaiveDate> {
+    let mut days = Vec::new();
+    for back in (2..=7).rev() {
+        let day = chrono::Utc::now().date_naive() - chrono::Days::new(back);
+        if matches!(
+            store.head(&daily_key(daily, day)).await,
+            Err(object_store::Error::NotFound { .. })
+        ) {
+            days.push(day);
+        }
+    }
+    days.push(yesterday());
+    days
+}
+
 /// Writes `{daily}/{day}.parquet` for each day from the packed files on
 /// the disk: every event received on that UTC day, sorted by time and
-/// then id, each id once. A second run writes the same file.
+/// then id, each id once. A second run writes the same file. A day that
+/// has no event has no file: one that is there is removed, because a
+/// wipe may have taken its last event.
 pub async fn compact(
+    data: &Path,
+    store: &dyn ObjectStore,
+    daily: &str,
+    days: &[NaiveDate],
+    dry_run: bool,
+) -> Result<()> {
+    let _lock = lock(data)?;
+    compact_locked(data, store, daily, days, dry_run).await
+}
+
+async fn compact_locked(
     data: &Path,
     store: &dyn ObjectStore,
     daily: &str,
@@ -52,7 +118,7 @@ pub async fn compact(
     }
     for day in days {
         let (from, to) = (day_start(*day), day_start(*day + chrono::Days::new(1)));
-        let tmp = data.join(format!(".daily-{day}.parquet"));
+        let tmp = wal::state_dir(data).join(format!(".daily-{day}.parquet"));
         let mut writer = pack::DailyWriter::create(&tmp)?;
         let mut seen = HashSet::new();
         let mut group: Vec<(Event, Fields)> = Vec::new();
@@ -92,11 +158,14 @@ pub async fn compact(
         group.sort_by(|a, b| (a.0.received_at_ms, &a.0.id).cmp(&(b.0.received_at_ms, &b.0.id)));
         writer.group(&group)?;
         let rows = writer.finish()?;
-        let key = Key::from(format!("{daily}/{day}.parquet"));
-        let state = if rows == 0 {
-            "none"
-        } else if dry_run {
+        let key = daily_key(daily, *day);
+        let state = if dry_run {
             "dry-run"
+        } else if rows == 0 {
+            match store.delete(&key).await {
+                Ok(()) | Err(object_store::Error::NotFound { .. }) => "none",
+                Err(e) => return Err(e).with_context(|| format!("remove {key}")),
+            }
         } else {
             store
                 .put(&key, fs::read(&tmp)?.into())
@@ -122,6 +191,7 @@ pub async fn restore(
 ) -> Result<()> {
     fs::create_dir_all(wal::wal_dir(data))?;
     fs::create_dir_all(wal::parquet_dir(data))?;
+    let _lock = lock(data)?;
     if !wal::list_segments(data)?.is_empty() {
         bail!("the data directory has log segments: stop the receiver and move them away, or let it pack them, before a restore");
     }
@@ -157,11 +227,18 @@ pub async fn restore(
         let body = store.get(&object.location).await?.bytes().await?;
         let dir = wal::parquet_dir(data);
         let tmp = dir.join(format!(".tmp-{name}"));
-        fs::write(&tmp, &body)?;
+        // on the disk before it has its name: a file with the name and
+        // without its rows would count as restored
+        let mut file = fs::File::create(&tmp)?;
+        file.write_all(&body)?;
+        file.sync_all()?;
         fs::rename(&tmp, dir.join(name))?;
+        fs::File::open(&dir)?.sync_all()?;
     }
-    if !dry_run && newest > archive::read_cursor(data) {
-        // these files are in the bucket: the backup must not send them again
+    // Only into an empty directory are all files below the newest one
+    // from the bucket. With files of its own, the backup finds out by
+    // itself what it has to send; it may send some again.
+    if !dry_run && local.is_empty() && newest > 0 {
         archive::write_cursor(data, newest)?;
     }
     println!(
@@ -217,15 +294,75 @@ impl Selector {
                 .issue
                 .is_none_or(|n| is_issue_type(kind) && f.number == n)
             && self.from.is_none_or(|d| e.received_at_ms >= day_start(d))
-            && self.to.or(self.from).is_none_or(|d| {
-                self.from.is_none() || e.received_at_ms < day_start(d + chrono::Days::new(1))
+            && self.from.is_none_or(|from| {
+                e.received_at_ms < day_start(self.to.unwrap_or(from) + chrono::Days::new(1))
             })
     }
+}
+
+/// The days whose daily file a wipe still has to write again. It is on
+/// the disk before the first file changes, so a wipe that stops in the
+/// middle does not forget them: the next one starts with them.
+fn owed_days_path(data: &Path) -> PathBuf {
+    wal::state_dir(data).join("wipe.days")
+}
+
+fn read_owed_days(data: &Path) -> Result<BTreeSet<NaiveDate>> {
+    let text = match fs::read_to_string(owed_days_path(data)) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeSet::new()),
+        // not "nothing is owed": the days would be forgotten
+        Err(e) => return Err(e).context("read the days that a wipe owes"),
+    };
+    text.lines()
+        .map(|l| NaiveDate::parse_from_str(l, "%Y-%m-%d").context("a day that a wipe owes"))
+        .collect()
+}
+
+/// Whole or not at all: a file that is cut in the middle would lose the
+/// days of the files that are wiped already.
+fn write_owed_days(data: &Path, days: &BTreeSet<NaiveDate>) -> Result<()> {
+    let text: String = days.iter().map(|d| format!("{d}\n")).collect();
+    let path = owed_days_path(data);
+    let tmp = path.with_extension("tmp");
+    let mut file = fs::File::create(&tmp)?;
+    file.write_all(text.as_bytes())?;
+    file.sync_all()?;
+    fs::rename(&tmp, &path)?;
+    fs::File::open(wal::state_dir(data))?.sync_all()?;
+    Ok(())
+}
+
+/// The matches of the selector in each log segment.
+fn waiting_in_segments(data: &Path, selector: &Selector) -> Result<Vec<(PathBuf, usize)>> {
+    let mut found = Vec::new();
+    for (_, path) in wal::list_segments(data)? {
+        let matches = match wal::read_segment(&path) {
+            Ok(segment) => segment
+                .events
+                .iter()
+                .filter(|e| selector.matches(e))
+                .count(),
+            // packed and removed since the listing
+            Err(_) if !path.exists() => continue,
+            Err(e) => return Err(e),
+        };
+        found.push((path, matches));
+    }
+    Ok(found)
 }
 
 /// Removes the selected events from the packed files, from the bucket
 /// and from the daily files. A wiped row keeps its place and its time
 /// and loses everything else, so the sequences after it do not move.
+///
+/// For each file the bucket changes first, the object and its copies,
+/// and the file on the disk after it. A wipe that fails has then changed
+/// nothing that a second run does not find again. The backup does not
+/// send a file while a wipe runs.
+///
+/// It finds the events that are on the disk. For an event that only the
+/// bucket still has, restore its files first.
 pub async fn wipe(
     data: &Path,
     bucket: Option<(&dyn ObjectStore, &str, Option<&str>)>,
@@ -235,12 +372,20 @@ pub async fn wipe(
     if selector.is_empty() {
         bail!("a wipe needs a selector: --id, --event, --repo, --org, --user, --pr, --issue or --from");
     }
+    let _lock = lock(data)?;
+    // The segments before the files: a segment that is packed between
+    // the two looks is then in the files. The other order would miss it.
+    let before = waiting_in_segments(data, selector)?;
     let dir = wal::parquet_dir(data);
     let (mut wiped, mut files) = (0, 0);
-    let mut days = BTreeSet::new();
+    let mut days = read_owed_days(data)?;
+    // every object of the bucket by its file name: an older version
+    // named the object of a file by the day it was packed, and such a
+    // copy under another day must go too
+    let mut objects: Option<HashMap<String, Vec<Key>>> = None;
     for (first, _, path) in wal::list_parquet(data)? {
         let rows = pack::read_file(&path, first)?;
-        let hits: Vec<usize> = (0..rows.len())
+        let hits: HashSet<usize> = (0..rows.len())
             .filter(|i| selector.matches(&rows[*i].0))
             .collect();
         if hits.is_empty() {
@@ -248,13 +393,11 @@ pub async fn wipe(
         }
         files += 1;
         wiped += hits.len();
-        days.extend(hits.iter().map(|i| day_of(rows[*i].0.received_at_ms)));
         if dry_run {
             continue;
         }
-        // the name of the object comes from the first row, which a wipe
-        // does not change
-        let key_before = archive::key_of(&path, bucket.map_or("", |b| b.1))?;
+        days.extend(hits.iter().map(|i| day_of(rows[*i].0.received_at_ms)));
+        write_owed_days(data, &days)?;
         let events: Vec<Event> = rows
             .iter()
             .enumerate()
@@ -266,36 +409,89 @@ pub async fn wipe(
                 }
             })
             .collect();
-        let written = pack::write_file(&dir, &events)?;
-        if let Some((store, _, _)) = bucket {
-            if archive::read_cursor(data) >= first {
+        let mut writer = pack::FileWriter::create(&dir)?;
+        writer.write(&events)?;
+        let (tmp, named) = writer.finish_unnamed()?.context("a file with no row")?;
+        if let Some((store, prefix, _)) = bucket {
+            let in_bucket = async {
+                if objects.is_none() {
+                    let listed: Vec<_> = store
+                        .list(Some(&Key::from(prefix)))
+                        .try_collect()
+                        .await
+                        .context("list the bucket")?;
+                    let mut by_name: HashMap<String, Vec<Key>> = HashMap::new();
+                    for object in listed {
+                        let name = object.location.filename().unwrap_or_default().to_string();
+                        by_name.entry(name).or_default().push(object.location);
+                    }
+                    objects = Some(by_name);
+                }
+                // the name of the object comes from the first row, which
+                // a wipe does not change
+                let key = archive::key_of(&path, prefix)?;
                 store
-                    .put(&key_before, fs::read(&written)?.into())
+                    .put(&key, fs::read(&tmp)?.into())
                     .await
-                    .with_context(|| format!("upload {key_before}"))?;
+                    .with_context(|| format!("upload {key}"))?;
+                let name = named
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or_default();
+                for copy in objects
+                    .as_ref()
+                    .and_then(|o| o.get(name))
+                    .into_iter()
+                    .flatten()
+                {
+                    if *copy != key {
+                        store
+                            .delete(copy)
+                            .await
+                            .with_context(|| format!("remove {copy}"))?;
+                        println!("wipe: removed the copy {copy}");
+                    }
+                }
+                anyhow::Ok(())
+            };
+            if let Err(e) = in_bucket.await {
+                fs::remove_file(&tmp)?;
+                return Err(e);
             }
         }
-    }
-    let mut waiting = 0;
-    for (_, path) in wal::list_segments(data)? {
-        waiting += wal::read_segment(&path)?
-            .events
-            .iter()
-            .filter(|e| selector.matches(e))
-            .count();
+        fs::rename(&tmp, &named)?;
+        fs::File::open(&dir)?.sync_all()?;
     }
     println!(
         "wipe: {wiped} events in {files} files{}",
         if dry_run { ", dry run" } else { "" }
     );
+    if dry_run {
+        return Ok(());
+    }
     if let Some((store, _, Some(daily))) = bucket {
-        if !dry_run && !days.is_empty() {
-            let days: Vec<NaiveDate> = days.into_iter().collect();
-            compact(data, store, daily, &days, false).await?;
+        if !days.is_empty() {
+            let list: Vec<NaiveDate> = days.iter().copied().collect();
+            compact_locked(data, store, daily, &list, false).await?;
         }
     }
+    // every daily file is written again: nothing is owed
+    match fs::remove_file(owed_days_path(data)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+        _ => {}
+    }
+    // A second look at the segments: a delivery can come while the wipe
+    // runs. And a segment that had a match and is gone was packed after
+    // the files were listed: its file was not looked at.
+    let after = waiting_in_segments(data, selector)?;
+    let packed_meanwhile: usize = before
+        .iter()
+        .filter(|(path, _)| !after.iter().any(|(p, _)| p == path))
+        .map(|(_, matches)| matches)
+        .sum();
+    let waiting = packed_meanwhile + after.iter().map(|(_, matches)| matches).sum::<usize>();
     if waiting > 0 {
-        bail!("{waiting} more events are in a log segment that is not packed yet: run the wipe again in some minutes");
+        bail!("{waiting} more events were in a log segment during the wipe: run the wipe again in some minutes");
     }
     Ok(())
 }
@@ -464,6 +660,171 @@ mod tests {
 
         let none = Selector::default();
         assert!(wipe(dir.path(), None, &none, false).await.is_err());
+    }
+
+    fn archive_cfg(data: &Path) -> archive::Config {
+        archive::Config {
+            data: data.to_path_buf(),
+            bucket: "b".into(),
+            endpoint: None,
+            region: "auto".into(),
+            prefix: "events".into(),
+            retention_days: 0,
+            metrics_listen: String::new(),
+        }
+    }
+
+    /// A bucket that refuses every write: a directory that is read-only.
+    fn refusing() -> (tempfile::TempDir, object_store::local::LocalFileSystem) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o555)).unwrap();
+        let store = object_store::local::LocalFileSystem::new_with_prefix(dir.path()).unwrap();
+        (dir, store)
+    }
+
+    #[tokio::test]
+    async fn a_wipe_that_cannot_reach_the_bucket_changes_nothing_and_a_second_one_finishes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut w = Writer::open(dir.path()).unwrap();
+        for n in 0..6 {
+            w.append(sample(n)).unwrap();
+        }
+        let seg = rotated(&mut w);
+        let file = pack::pack_segment(dir.path(), &seg).unwrap().unwrap();
+        let store = InMemory::new();
+        archive::pass(&archive_cfg(dir.path()), &store)
+            .await
+            .unwrap();
+        let selector = Selector {
+            pr: Some(1),
+            ..Default::default()
+        };
+
+        let (_keep, down) = refusing();
+        let failed = wipe(
+            dir.path(),
+            Some((&down, "events", Some("daily"))),
+            &selector,
+            false,
+        )
+        .await;
+        assert!(failed.is_err());
+        // the event is still there, so the next run finds it again
+        assert!(pack::read_file(&file, 1)
+            .unwrap()
+            .iter()
+            .all(|r| !pack::is_wiped(&r.0)));
+        assert!(
+            wal::list_parquet(dir.path()).unwrap().len() == 1,
+            "no half file is left"
+        );
+
+        wipe(
+            dir.path(),
+            Some((&store, "events", Some("daily"))),
+            &selector,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            pack::read_file(&file, 1)
+                .unwrap()
+                .iter()
+                .filter(|r| pack::is_wiped(&r.0))
+                .count(),
+            1
+        );
+        assert!(read_owed_days(dir.path()).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_wipe_of_the_last_event_of_a_day_removes_its_daily_file_and_old_copies() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut w = Writer::open(dir.path()).unwrap();
+        w.append(sample(0)).unwrap();
+        let seg = rotated(&mut w);
+        let file = pack::pack_segment(dir.path(), &seg).unwrap().unwrap();
+        let store = InMemory::new();
+        archive::pass(&archive_cfg(dir.path()), &store)
+            .await
+            .unwrap();
+        let day = day_of(sample(0).received_at_ms);
+        compact(dir.path(), &store, "daily", &[day], false)
+            .await
+            .unwrap();
+        // a copy of the file under another day, as an older version named it
+        let name = file.file_name().unwrap().to_str().unwrap();
+        let copy = Key::from(format!("events/2026/12/01/{name}"));
+        store
+            .put(&copy, fs::read(&file).unwrap().into())
+            .await
+            .unwrap();
+        assert_eq!(keys(&store).await.len(), 3);
+
+        let selector = Selector {
+            ids: vec!["delivery-0".into()],
+            ..Default::default()
+        };
+        wipe(
+            dir.path(),
+            Some((&store, "events", Some("daily"))),
+            &selector,
+            false,
+        )
+        .await
+        .unwrap();
+        let left = keys(&store).await;
+        assert_eq!(left.len(), 1, "{left:?}");
+        assert!(left[0].starts_with("events/2026/11/30/"), "{left:?}");
+    }
+
+    #[tokio::test]
+    async fn the_backup_sends_no_file_while_a_command_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut w = Writer::open(dir.path()).unwrap();
+        w.append(sample(0)).unwrap();
+        let seg = rotated(&mut w);
+        pack::pack_segment(dir.path(), &seg).unwrap();
+        let store = InMemory::new();
+
+        let command = lock(dir.path()).unwrap();
+        archive::pass(&archive_cfg(dir.path()), &store)
+            .await
+            .unwrap();
+        assert!(keys(&store).await.is_empty());
+        assert_eq!(archive::read_cursor(dir.path()), 0);
+
+        drop(command);
+        archive::pass(&archive_cfg(dir.path()), &store)
+            .await
+            .unwrap();
+        assert_eq!(keys(&store).await.len(), 1);
+        assert_eq!(archive::read_cursor(dir.path()), 1);
+    }
+    #[tokio::test]
+    async fn a_restore_beside_local_files_leaves_the_position_of_the_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut w = Writer::open(dir.path()).unwrap();
+        w.append(sample(0)).unwrap();
+        let seg = rotated(&mut w);
+        pack::pack_segment(dir.path(), &seg).unwrap();
+        drop(w);
+        for (_, segment) in wal::list_segments(dir.path()).unwrap() {
+            fs::remove_file(segment).unwrap();
+        }
+        // a restore into a directory that has a file of its own leaves the
+        // position of the backup alone: that file is not in the bucket
+        let store = InMemory::new();
+        restore(dir.path(), &store, "events", None, false)
+            .await
+            .unwrap();
+        assert_eq!(archive::read_cursor(dir.path()), 0);
+        archive::pass(&archive_cfg(dir.path()), &store)
+            .await
+            .unwrap();
+        assert_eq!(archive::read_cursor(dir.path()), 1);
     }
 
     #[tokio::test]
