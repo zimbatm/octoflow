@@ -23,6 +23,7 @@ pkgs.testers.runNixOSTest {
               "rs-archive"
               "rs-ingest"
               "rs-serve"
+              "rs-serve-2"
               "s3"
               "sse"
               "webhook"
@@ -57,6 +58,11 @@ pkgs.testers.runNixOSTest {
         enableACME = lib.mkForce false;
         forceSSL = lib.mkForce false;
       };
+      # a second configuration to switch to, as a deploy does: it changes
+      # the settings of both readers of the shadow
+      system.switch.enable = true;
+      specialisation.roll.configuration.services.octoflow.site.title = lib.mkForce "Octoflow rolled";
+
       # a segment is packed after 5 minutes; the test does not wait that long
       systemd.services.octoflow-rs-ingest.environment.OCTOFLOW_ROTATE_SECS = "2";
 
@@ -408,6 +414,37 @@ pkgs.testers.runNixOSTest {
       machine.fail("systemctl is-failed octoflow-rs-serve")
       machine.succeed("systemctl start octoflow-rs-serve")
       machine.wait_for_open_port(8191)
+
+    with subtest("two readers: the same sequences, a memory limit each, and one answers all through a deploy"):
+      machine.wait_for_unit("octoflow-rs-serve-2.service")
+      machine.wait_for_open_port(8192)
+      seen = [
+        machine.succeed(f"(timeout 3 curl -sN 'http://127.0.0.1:{port}/events?last=100&payload=none' || true) | grep -E '^(id|data): ' | md5sum").strip()
+        for port in (8191, 8192)
+      ]
+      assert seen[0] == seen[1], f"the two readers differ: {seen}"
+      for unit in ["octoflow-rs-serve", "octoflow-rs-serve-2"]:
+        limits = machine.succeed(f"systemctl show {unit} -p MemoryMax -p MemorySwapMax -p Type").split()
+        assert sorted(limits) == ["MemoryMax=1073741824", "MemorySwapMax=0", "Type=notify"], f"{unit}: {limits}"
+      machine.succeed(
+        "rm -f /tmp/reader-gap; (while true; do "
+        "curl -sf -m 1 http://127.0.0.1:8191/health >/dev/null || curl -sf -m 1 http://127.0.0.1:8192/health >/dev/null || date +%s.%N >> /tmp/reader-gap; "
+        "sleep 0.005; done) >/dev/null 2>&1 & echo $! > /tmp/reader-loop.pid"
+      )
+      # a deploy that changes what both readers run with
+      machine.succeed("/run/current-system/specialisation/roll/bin/switch-to-configuration test >&2")
+      machine.wait_until_succeeds(
+        "curl -sf http://127.0.0.1:8191/site | grep -q 'Octoflow rolled' && curl -sf http://127.0.0.1:8192/site | grep -q 'Octoflow rolled'",
+        timeout=30,
+      )
+      machine.succeed("sleep 1; kill $(cat /tmp/reader-loop.pid)")
+      machine.fail("test -s /tmp/reader-gap")
+      # the first reader starts the second one again from its ExecStartPost,
+      # which systemd runs after the ready signal: after the new process began
+      first_up = int(machine.succeed("systemctl show octoflow-rs-serve -p ExecMainStartTimestampMonotonic --value"))
+      second_down = int(machine.succeed("systemctl show octoflow-rs-serve-2 -p InactiveEnterTimestampMonotonic --value"))
+      assert second_down >= first_up, f"the second reader stopped at {second_down}, before the new first reader began at {first_up}"
+      machine.wait_for_open_port(8192)
 
     with subtest("a delivery passes while the shadow is down"):
       machine.succeed("systemctl stop octoflow-rs-ingest.socket octoflow-rs-ingest.service")

@@ -148,6 +148,7 @@ in
         nats = "127.0.0.1:9185";
         rs-ingest = "127.0.0.1:9190";
         rs-serve = "127.0.0.1:9191";
+        rs-serve-2 = "127.0.0.1:9193";
         rs-archive = "127.0.0.1:9192";
       };
       description = "Prometheus /metrics address per service; an empty string disables it. `nats` is prometheus-nats-exporter in front of the local server's monitoring port.";
@@ -198,6 +199,16 @@ in
         type = lib.types.str;
         default = "127.0.0.1:8191";
         description = "The SSE API of the shadow, to compare with the one of `sse.listen`.";
+      };
+      secondServeListen = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = "127.0.0.1:8192";
+        description = "The address of a second reader of the shadow, so that one answers while the other starts again. `null` runs one reader.";
+      };
+      serveMemoryMax = lib.mkOption {
+        type = lib.types.str;
+        default = "1G";
+        description = "The memory that each reader of the shadow may use, as systemd `MemoryMax`, with no swap. The index takes about 250 MB for 30 days of nixpkgs.";
       };
       s3KeyPrefix = lib.mkOption {
         type = lib.types.nullOr lib.types.str;
@@ -321,6 +332,7 @@ in
         nats = cfg.nats.enable;
         rs-ingest = cfg.shadow.enable;
         rs-serve = cfg.shadow.enable;
+        rs-serve-2 = cfg.shadow.enable && cfg.shadow.secondServeListen != null;
         rs-archive = cfg.shadow.enable && cfg.s3.bucket != null && cfg.shadow.s3KeyPrefix != null;
       }
       .${unit} or true
@@ -456,14 +468,71 @@ in
             cfg.webhook.environmentFile != null
           ) cfg.webhook.environmentFile;
         };
-        octoflow-rs-serve = shadowUnit "octoflow shadow SSE server" "serve" {
-          after = [ "octoflow-rs-ingest.service" ];
-          environment = siteEnvironment // {
-            SSE_LISTEN_ADDR = cfg.shadow.serveListen;
-            METRICS_LISTEN_ADDR = cfg.metricsListen.rs-serve or "";
-          };
-        };
       }
+      // (
+        let
+          # the readers build the same index from the same files, so a
+          # client that loses one resumes on the other with its last id
+          reader =
+            listen: metrics: extra:
+            shadowUnit "octoflow shadow SSE server" "serve" (
+              lib.recursiveUpdate {
+                after = [ "octoflow-rs-ingest.service" ];
+                environment = siteEnvironment // {
+                  SSE_LISTEN_ADDR = listen;
+                  METRICS_LISTEN_ADDR = metrics;
+                };
+                serviceConfig = {
+                  # ready is when the index is loaded, not when the process is up
+                  Type = "notify";
+                  # the index and the replays in memory have a bound; past
+                  # it the kernel stops this reader, and no other unit pays
+                  MemoryMax = cfg.shadow.serveMemoryMax;
+                  MemorySwapMax = 0;
+                };
+              } extra
+            );
+          second = cfg.shadow.secondServeListen != null;
+          # what the second reader runs with. systemd stops every unit of
+          # a restart before it starts one, so a restart of both readers
+          # leaves a moment with none. The first reader starts the second
+          # one again by itself, once it is ready, when this differs from
+          # what the second one started with.
+          version = builtins.hashString "sha256" (
+            builtins.toJSON {
+              package = "${cfg.shadow.package}";
+              environment = cfg.environment // siteEnvironment;
+              inherit (cfg.shadow) secondServeListen serveMemoryMax;
+              metrics = cfg.metricsListen.rs-serve-2 or "";
+            }
+          );
+          stamp = "/run/octoflow-rs-serve-2.version";
+        in
+        {
+          octoflow-rs-serve = reader cfg.shadow.serveListen (cfg.metricsListen.rs-serve or "") (
+            lib.optionalAttrs second {
+              # "+": as root, outside the sandbox of the unit
+              serviceConfig.ExecStartPost = "+${pkgs.writeShellScript "octoflow-rs-serve-roll" ''
+                if [ "$(cat ${stamp} 2>/dev/null)" = ${version} ]; then
+                  exit 0
+                fi
+                exec ${config.systemd.package}/bin/systemctl --no-block restart octoflow-rs-serve-2.service
+              ''}";
+            }
+          );
+        }
+        // lib.optionalAttrs second {
+          octoflow-rs-serve-2 =
+            reader cfg.shadow.secondServeListen (cfg.metricsListen.rs-serve-2 or "")
+              {
+                # a deploy leaves it alone; the first reader starts it again
+                restartIfChanged = false;
+                serviceConfig.ExecStartPost = "+${pkgs.writeShellScript "octoflow-rs-serve-2-started" ''
+                  echo ${version} > ${stamp}
+                ''}";
+              };
+        }
+      )
       // lib.optionalAttrs (cfg.s3.bucket != null && cfg.shadow.s3KeyPrefix != null) {
         octoflow-rs-archive = shadowUnit "octoflow shadow backup to S3" "archive" {
           wants = [ "network-online.target" ];

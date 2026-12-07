@@ -13,12 +13,29 @@ services.octoflow.shadow.enable = true;
 | Unit | Command | Does |
 |---|---|---|
 | `octoflow-rs-ingest` | `octoflow-rs ingest` | receives a copy of each delivery, appends it to a log segment, packs closed segments into Parquet files |
-| `octoflow-rs-serve` | `octoflow-rs serve` | the SSE routes, from the files |
+| `octoflow-rs-serve`, `octoflow-rs-serve-2` | `octoflow-rs serve` | the SSE routes, from the files; two readers on two ports, so that one answers while the other starts again |
 | `octoflow-rs-archive` | `octoflow-rs archive` | uploads each Parquet file to `shadow.s3KeyPrefix`, removes files older than `shadow.retentionDays` from the disk |
 
 The three share only `/var/lib/octoflow-rs`. nginx sends the copy with
 `mirror` and drops the answer. It gives the shadow 1 second to connect
 and 2 seconds to answer.
+
+## Two readers
+
+The readers build the same index from the same files, so both give an
+event the same sequence. A client that loses its stream on one resumes
+on the other with `Last-Event-ID`.
+
+systemd stops every unit of a restart before it starts one, so a
+restart of both readers would leave a moment with none. A deploy
+restarts only the first reader. When that one is ready, with its index
+loaded, it starts the second one again, if the second one runs an older
+package or older settings. A crash of the first reader does not touch
+the second.
+
+Each reader has a memory limit, `shadow.serveMemoryMax`, and no swap.
+Past it the kernel stops that reader and systemd starts it again, while
+the other one answers.
 
 ## Compare
 

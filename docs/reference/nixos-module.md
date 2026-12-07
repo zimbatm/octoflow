@@ -22,6 +22,8 @@
 | `shadow.enable` | bool | `false` | run the Rust rewrite beside the services: nginx sends it a copy of each delivery, and it serves nothing public; see [Shadow mode](../how-to/shadow-mode.md) |
 | `shadow.ingestListen` | string | `127.0.0.1:8190` | where the shadow receiver listens |
 | `shadow.serveListen` | string | `127.0.0.1:8191` | the SSE API of the shadow |
+| `shadow.secondServeListen` | string or null | `127.0.0.1:8192` | the address of a second reader; `null` runs one reader |
+| `shadow.serveMemoryMax` | string | `1G` | the memory that each reader may use, with no swap; past it the kernel stops that reader |
 | `shadow.s3KeyPrefix` | string or null | `github-events-rs` | where the shadow uploads its Parquet files in `s3.bucket`; `null` uploads nothing |
 | `shadow.retentionDays` | number | `30` | days that an uploaded file stays on the disk; `0` keeps all |
 | `site.title` | string | `Octoflow` | `SITE_TITLE`, the name on the landing page |

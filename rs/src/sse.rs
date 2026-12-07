@@ -570,6 +570,25 @@ fn site_body(title: &str, intro: &str, streams: &str) -> Result<String> {
     Ok(body.to_string())
 }
 
+/// Tells systemd that the unit is ready: the index is loaded and the port
+/// is open. Until then a deploy does not stop the other reader. Without
+/// systemd there is no socket to tell, and nothing happens.
+fn ready() {
+    use std::os::linux::net::SocketAddrExt;
+    use std::os::unix::net::{SocketAddr, UnixDatagram};
+    let Ok(path) = std::env::var("NOTIFY_SOCKET") else {
+        return;
+    };
+    let sent = UnixDatagram::unbound().and_then(|socket| match path.strip_prefix('@') {
+        // a name in the abstract namespace, not a file
+        Some(name) => socket.send_to_addr(b"READY=1", &SocketAddr::from_abstract_name(name)?),
+        None => socket.send_to(b"READY=1", &path),
+    });
+    if let Err(e) = sent {
+        eprintln!("serve: cannot tell systemd that the unit is ready: {e}");
+    }
+}
+
 pub async fn run(data: &std::path::Path, listen: &str, metrics_listen: String) -> Result<()> {
     let env = |name: &str| std::env::var(name).unwrap_or_default();
     // the name of the Go services, so one setting is for both
@@ -635,6 +654,7 @@ pub async fn run(data: &std::path::Path, listen: &str, metrics_listen: String) -
     let stopper = api_stop;
     let listener = listener(listen)?;
     eprintln!("serve: listening on {}", listener.local_addr()?);
+    ready();
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             shutdown().await;
