@@ -172,10 +172,10 @@ fn numbers(batch: &RecordBatch) -> Option<&Int64Array> {
     batch.column_by_name("number")?.as_any().downcast_ref()
 }
 
-/// The delivery ids of a packed file, in order.
-pub fn read_ids(path: &Path) -> Result<Vec<String>> {
+/// The delivery id and the time of each row of a packed file, in order.
+pub fn read_ids(path: &Path) -> Result<Vec<(String, i64)>> {
     let builder = ParquetRecordBatchReaderBuilder::try_new(File::open(path)?)?;
-    let mask = ProjectionMask::columns(builder.parquet_schema(), ["id"]);
+    let mask = ProjectionMask::columns(builder.parquet_schema(), ["id", "received_at"]);
     let mut out = Vec::new();
     for batch in builder
         .with_projection(mask)
@@ -183,7 +183,14 @@ pub fn read_ids(path: &Path) -> Result<Vec<String>> {
         .build()?
     {
         let batch = batch?;
-        out.extend(strings(&batch, "id")?.iter().flatten().map(str::to_string));
+        let ts = times(&batch)?;
+        out.extend(
+            strings(&batch, "id")?
+                .iter()
+                .flatten()
+                .map(str::to_string)
+                .zip(ts),
+        );
     }
     Ok(out)
 }

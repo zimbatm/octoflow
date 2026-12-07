@@ -79,6 +79,17 @@ enum Command {
         secret: String,
         files: Vec<PathBuf>,
     },
+    /// Compare a data directory with archive files of the same period, by
+    /// delivery id: for two systems that got the same deliveries
+    Compare {
+        #[arg(long, env = "OCTOFLOW_DATA_DIR")]
+        data_dir: PathBuf,
+        /// Seconds left out at each end of the common period, where one
+        /// side may have a delivery that the other has in its next file
+        #[arg(long, default_value_t = 120)]
+        margin_secs: i64,
+        files: Vec<PathBuf>,
+    },
     /// Compare the data directory with the archive files it was fed
     Verify {
         #[arg(long, env = "OCTOFLOW_DATA_DIR")]
@@ -239,6 +250,78 @@ fn verify(data: &Path, files: &[PathBuf]) -> Result<()> {
     Ok(())
 }
 
+/// The ids of both sides in the period that both cover, and what each
+/// side has alone. The order and the exact times may differ: two
+/// receivers take one delivery at two moments.
+fn compare(data: &Path, margin_secs: i64, files: &[PathBuf]) -> Result<()> {
+    use std::collections::HashMap;
+    let mut stored: HashMap<String, i64> = HashMap::new();
+    for (_, _, path) in wal::list_parquet(data)? {
+        stored.extend(pack::read_ids(&path)?);
+    }
+    for (_, path) in wal::list_segments(data)? {
+        stored.extend(
+            wal::read_segment(&path)?
+                .events
+                .into_iter()
+                .map(|e| (e.id, e.received_at_ms)),
+        );
+    }
+    let mut archive: HashMap<String, i64> = HashMap::new();
+    for file in files {
+        archive.extend(pack::read_ids(file)?);
+    }
+    let span = |m: &HashMap<String, i64>| Some((*m.values().min()?, *m.values().max()?));
+    let (Some(s), Some(a)) = (span(&stored), span(&archive)) else {
+        bail!("one side has no event");
+    };
+    let (from, to) = (
+        s.0.max(a.0) + margin_secs * 1000,
+        s.1.min(a.1) - margin_secs * 1000,
+    );
+    if from >= to {
+        bail!("the two sides have no common period");
+    }
+    let within = |ts: i64| ts >= from && ts <= to;
+    let alone = |one: &HashMap<String, i64>, other: &HashMap<String, i64>| {
+        let mut ids: Vec<(i64, &str)> = one
+            .iter()
+            .filter(|(id, ts)| within(**ts) && !other.contains_key(*id))
+            .map(|(id, ts)| (*ts, id.as_str()))
+            .collect();
+        ids.sort();
+        ids.into_iter()
+            .map(|(ts, id)| format!("{} {id}", event::rfc3339(ts)))
+            .collect::<Vec<_>>()
+    };
+    let count = |m: &HashMap<String, i64>| m.values().filter(|ts| within(**ts)).count();
+    let (only_archive, only_stored) = (alone(&archive, &stored), alone(&stored, &archive));
+    println!(
+        "compare: from {} to {}",
+        event::rfc3339(from),
+        event::rfc3339(to)
+    );
+    println!(
+        "compare: {} in the archive files, {} in the data directory",
+        count(&archive),
+        count(&stored)
+    );
+    for (name, ids) in [
+        ("only in the archive files", &only_archive),
+        ("only in the data directory", &only_stored),
+    ] {
+        println!("compare: {} {name}", ids.len());
+        for id in ids.iter().take(20) {
+            println!("  {id}");
+        }
+    }
+    if !only_archive.is_empty() || !only_stored.is_empty() {
+        bail!("the two sides differ");
+    }
+    println!("compare: both sides have the same deliveries");
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let runtime = || {
         tokio::runtime::Builder::new_multi_thread()
@@ -295,6 +378,11 @@ fn main() -> Result<()> {
             runtime()?.block_on(archive::run(cfg))
         }
         Command::Replay { to, secret, files } => replay(&to, &secret, &files),
+        Command::Compare {
+            data_dir,
+            margin_secs,
+            files,
+        } => compare(&data_dir, margin_secs, &files),
         Command::Verify { data_dir, files } => verify(&data_dir, &files),
     }
 }

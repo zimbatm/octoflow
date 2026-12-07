@@ -91,7 +91,8 @@ impl Known {
                 break;
             }
             match pack::read_ids(path) {
-                Ok(mut ids) => {
+                Ok(ids) => {
+                    let mut ids: Vec<String> = ids.into_iter().map(|row| row.0).collect();
                     ids.reverse();
                     known.extend(ids);
                 }

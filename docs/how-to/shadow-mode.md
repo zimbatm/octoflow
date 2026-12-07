@@ -53,6 +53,21 @@ $ curl -sN 'http://127.0.0.1:8191/events/repo/NixOS/nixpkgs?last=5&payload=none'
 The `id` of each event is the same on both. The SSE `id:` line is not:
 each server has its own sequence.
 
+`octoflow-rs compare --data-dir DIR FILE...` compares a data directory
+with archive files of the same period by delivery id, for example the
+files of the shadow with the daily file of the services. It prints the
+deliveries that only one side has, and leaves out two minutes at each
+end of the common period.
+
+```console
+$ octoflow-rs compare --data-dir /var/lib/octoflow-rs github-events-daily/2026-12-06.parquet
+compare: from 2026-12-06T22:51:49.672000Z to 2026-12-06T23:57:59.133000Z
+compare: 8330 in the archive files, 8330 in the data directory
+compare: 0 only in the archive files
+compare: 0 only in the data directory
+compare: both sides have the same deliveries
+```
+
 `octoflow-rs verify --data-dir DIR FILE...` compares a data directory
 with archive files, event by event. It expects the same order, so it
 fits a directory that `octoflow-rs replay` filled from those files.
