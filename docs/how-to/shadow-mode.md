@@ -34,8 +34,32 @@ package or older settings. A crash of the first reader does not touch
 the second.
 
 Each unit has a memory limit, `shadow.memoryMax`, and no swap. Past it
-Past it the kernel stops that unit and systemd starts it again. For a
-reader, the other one answers meanwhile.
+the kernel stops that unit and systemd starts it again. For a reader,
+the other one answers meanwhile.
+
+A reader takes about 50 bytes for each event in its index: 260 MB for
+30 days of nixpkgs. With 1,000 streams, 600 of them with a replay of
+1,000 events, and 500 live events in a second, it took 300 MB. At most
+4 reads of stored events run at a time, and at most 16 replays with
+payloads hold a chunk of about 4 MiB, so many clients that replay
+together wait for each other and do not add memory. A client that
+reads slowly holds its chunk meanwhile.
+
+The receiver keeps its socket through a deploy: systemd holds the
+deliveries until the new process takes them. Only a change of the
+socket unit itself closes it, for about a second.
+
+## Send the reads to the shadow
+
+`shadow.serveReads = true` makes nginx send the SSE API of `domain` to
+the two readers and no longer to the SSE server of the services. A
+reader that starts again refuses the connection, and nginx asks the
+other one.
+
+The event ids of the shadow are not the ids of the services. A client
+that comes back with a `Last-Event-ID` from before the switch starts at
+a wrong place, once. `shadow.serveReads = false` goes back, with the
+same effect.
 
 ## Compare
 
@@ -157,7 +181,12 @@ What a wipe does and does not do:
   again; run it again until it ends without an error.
 - A day that has no event left has no daily file: the wipe removes it.
 - `compact`, `restore` and `wipe` take a lock on the data directory,
-  so one of them runs at a time.
+  so one of them runs at a time. The backup sends no file and removes
+  none while one of them runs.
+- A wipe finds the events that are on the disk. For an event that only
+  the bucket still has, older than `shadow.retentionDays`, run `restore
+  --from` for its days into an empty directory, and the wipe on that
+  directory.
 - An event that is still in a log segment is not wiped. The command
   says how many there are and ends with an error; run it again after
   the segment is packed, five minutes at most.

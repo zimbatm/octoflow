@@ -59,9 +59,19 @@ pkgs.testers.runNixOSTest {
         forceSSL = lib.mkForce false;
       };
       # a second configuration to switch to, as a deploy does: it changes
-      # the settings of both readers of the shadow
+      # the settings of the receiver and of both readers of the shadow
       system.switch.enable = true;
-      specialisation.roll.configuration.services.octoflow.site.title = lib.mkForce "Octoflow rolled";
+      specialisation.roll.configuration = {
+        services.octoflow.site.title = lib.mkForce "Octoflow rolled";
+        systemd.services.octoflow-rs-ingest.environment.OCTOFLOW_ROLLED = "1";
+      };
+      # nginx sends the reads to the shadow: once with nothing else
+      # changed, and once with other settings for the readers
+      specialisation.reads.configuration.services.octoflow.shadow.serveReads = true;
+      specialisation.readsRolled.configuration.services.octoflow = {
+        site.title = lib.mkForce "Octoflow reads";
+        shadow.serveReads = true;
+      };
 
       # a segment is packed after 5 minutes; the test does not wait that long
       systemd.services.octoflow-rs-ingest.environment.OCTOFLOW_ROTATE_SECS = "2";
@@ -446,6 +456,12 @@ pkgs.testers.runNixOSTest {
       machine.succeed("systemctl start octoflow-rs-serve")
       machine.wait_for_open_port(8191)
 
+    def next_sequence():
+      return int(machine.succeed("curl -sf http://127.0.0.1:9190/metrics | grep '^octoflow_wal_next_sequence ' | cut -d' ' -f2").strip())
+
+    def shadow_has(delivery):
+      return "(timeout 3 curl -sN 'http://127.0.0.1:8191/events?last=200&payload=none' || true) | grep -q '\"id\":\"" + delivery + "\"'"
+
     with subtest("two readers: the same sequences, a memory limit each, and one answers all through a deploy"):
       machine.wait_for_unit("octoflow-rs-serve-2.service")
       machine.wait_for_open_port(8192)
@@ -458,26 +474,105 @@ pkgs.testers.runNixOSTest {
       for unit in ["octoflow-rs-serve", "octoflow-rs-serve-2"]:
         limits = machine.succeed(f"systemctl show {unit} -p MemoryMax -p MemorySwapMax -p Type").split()
         assert sorted(limits) == ["MemoryMax=1073741824", "MemorySwapMax=0", "Type=notify"], f"{unit}: {limits}"
+      def switch_with_a_reader_up(system, title, ask):
+        """Switches to a system as a deploy does. `ask` is a request that must get an answer at each moment."""
+        machine.succeed(
+          "rm -f /tmp/reader-gap; (while true; do "
+          f"{ask} || date +%s.%N >> /tmp/reader-gap; "
+          "sleep 0.005; done) >/dev/null 2>&1 & echo $! > /tmp/reader-loop.pid"
+        )
+        machine.succeed(f"{system}/bin/switch-to-configuration test >&2")
+        machine.wait_until_succeeds(
+          f"curl -sf http://127.0.0.1:8191/site | jq -e '.title == \"{title}\"' && curl -sf http://127.0.0.1:8192/site | jq -e '.title == \"{title}\"'",
+          timeout=30,
+        )
+        machine.succeed("sleep 1; kill $(cat /tmp/reader-loop.pid)")
+        machine.fail("test -s /tmp/reader-gap")
+        # the second reader stops only after the first one, the new process,
+        # has its index and its port: the line that it logs then
+        listening = machine.succeed("journalctl -u octoflow-rs-serve -o short-monotonic --no-pager | grep 'serve: listening' | tail -1 | grep -oE '[0-9]+\.[0-9]+' | head -1").strip()
+        first_up = int(float(listening) * 1000000)
+        second_down = int(machine.succeed("systemctl show octoflow-rs-serve-2 -p InactiveEnterTimestampMonotonic --value"))
+        assert second_down >= first_up, f"the second reader stopped at {second_down}, before the first one listened at {first_up}"
+        machine.wait_for_open_port(8192)
+
+      one_of_two = "curl -sf -m 1 http://127.0.0.1:8191/health >/dev/null || curl -sf -m 1 http://127.0.0.1:8192/health >/dev/null"
+      parent = machine.succeed("readlink -f /run/current-system").strip()
+      socket_up = machine.succeed("systemctl show octoflow-rs-ingest.socket -p ActiveEnterTimestampMonotonic --value")
+      receiver = machine.succeed("systemctl show octoflow-rs-ingest -p MainPID --value")
+      refused = "journalctl -u nginx --no-pager | grep -c 'subrequest: \"/octoflow-shadow\"' || true"
+      refused_before = machine.succeed(refused)
+      # deliveries all through the deploy, 10 in a second
       machine.succeed(
-        "rm -f /tmp/reader-gap; (while true; do "
-        "curl -sf -m 1 http://127.0.0.1:8191/health >/dev/null || curl -sf -m 1 http://127.0.0.1:8192/health >/dev/null || date +%s.%N >> /tmp/reader-gap; "
-        "sleep 0.005; done) >/dev/null 2>&1 & echo $! > /tmp/reader-loop.pid"
+        "(for i in $(seq 1 60); do "
+        "curl -s -o /dev/null -X POST http://127.0.0.1/webhook -H 'Host: octoflow.test' "
+        "-H 'Content-Type: application/json' -H 'X-GitHub-Event: pull_request' "
+        f"-H \"X-GitHub-Delivery: vm-roll-$i\" -H 'X-Hub-Signature-256: sha256={sig}' "
+        "--data-binary @/tmp/payload.json; sleep 0.1; done; touch /tmp/roll-deliveries-done) >/dev/null 2>&1 &"
       )
-      # a deploy that changes what both readers run with
-      machine.succeed("/run/current-system/specialisation/roll/bin/switch-to-configuration test >&2")
+      # a deploy that changes what the receiver and both readers run with
+      switch_with_a_reader_up(f"{parent}/specialisation/roll", "Octoflow rolled", one_of_two)
+      # the receiver is a new process, and its socket never closed
+      assert machine.succeed("systemctl show octoflow-rs-ingest -p MainPID --value") != receiver, "the receiver did not start again"
+      assert machine.succeed("systemctl show octoflow-rs-ingest.socket -p ActiveEnterTimestampMonotonic --value") == socket_up, "the socket of the receiver closed"
+      machine.wait_until_succeeds("test -e /tmp/roll-deliveries-done", timeout=60)
+      # nginx reached the receiver each time, and the shadow has all 60
+      assert machine.succeed(refused) == refused_before, "nginx could not reach the shadow during the deploy"
       machine.wait_until_succeeds(
-        "curl -sf http://127.0.0.1:8191/site | grep -q 'Octoflow rolled' && curl -sf http://127.0.0.1:8192/site | grep -q 'Octoflow rolled'",
+        "test $((timeout 3 curl -sN 'http://127.0.0.1:8191/events?last=200&payload=none' || true) | grep -c '\"id\":\"vm-roll-') = 60",
         timeout=30,
       )
-      machine.succeed("sleep 1; kill $(cat /tmp/reader-loop.pid)")
-      machine.fail("test -s /tmp/reader-gap")
-      # the second reader stops only after the first one, the new process,
-      # has its index and its port: the line that it logs then
-      listening = machine.succeed("journalctl -u octoflow-rs-serve -o short-monotonic --no-pager | grep 'serve: listening' | tail -1 | grep -oE '[0-9]+\.[0-9]+' | head -1").strip()
-      first_up = int(float(listening) * 1000000)
-      second_down = int(machine.succeed("systemctl show octoflow-rs-serve-2 -p InactiveEnterTimestampMonotonic --value"))
-      assert second_down >= first_up, f"the second reader stopped at {second_down}, before the first one listened at {first_up}"
-      machine.wait_for_open_port(8192)
+
+    with subtest("a deploy back to the system before rolls the readers the same way"):
+      switch_with_a_reader_up(parent, "Octoflow", one_of_two)
+
+    with subtest("nginx sends the reads to the two readers, and a client sees no deploy"):
+      site = "curl -sf -m 2 -H 'Host: octoflow.test' http://127.0.0.1/site"
+      machine.succeed(f"{site} | jq -e '.title == \"Octoflow\"'")
+      # requests through nginx all the time, below its rate limit of 10 in
+      # a second for one address
+      through = "sleep 0.15; curl -sf -m 2 -H 'Host: octoflow.test' http://127.0.0.1/health >/dev/null"
+      # the switch itself: the Go server answers until nginx has its new
+      # configuration, and the readers after that
+      switch_with_a_reader_up(f"{parent}/specialisation/reads", "Octoflow", through)
+      # the Go server is not needed for a read any more
+      machine.succeed("systemctl stop octoflow-sse")
+      out = machine.succeed("(timeout 3 curl -sN -H 'Host: octoflow.test' 'http://127.0.0.1/events?last=5&payload=none' || true)")
+      assert out.count("\nid: ") == 5, out
+      # A client with a stream through nginx, as a browser: when the stream
+      # ends, it comes back with the last id that it has. It writes the id
+      # of each whole frame.
+      start = int(machine.succeed("curl -sf http://127.0.0.1:8191/stats | jq .last_sequence").strip())
+      machine.succeed(
+        f"rm -f /tmp/resume.ids /tmp/resume-done; (last={start}; end=$(( $(date +%s) + 25 )); "
+        "while [ $(date +%s) -lt $end ]; do "
+        "(timeout 2 curl -sN -H 'Host: octoflow.test' -H \"Last-Event-ID: $last\" 'http://127.0.0.1/events?payload=none' || true) "
+        "| awk '/^id: /{id=$2} /^$/{if (id != \"\") {print id; id=\"\"}}' >> /tmp/resume.ids; "
+        "new=$(tail -n 1 /tmp/resume.ids); [ -n \"$new\" ] && last=$new; sleep 0.2; "
+        "done; touch /tmp/resume-done) >/dev/null 2>&1 &"
+      )
+      machine.succeed(
+        "(for i in $(seq 1 60); do "
+        "curl -s -o /dev/null -X POST http://127.0.0.1/webhook -H 'Host: octoflow.test' "
+        "-H 'Content-Type: application/json' -H 'X-GitHub-Event: pull_request' "
+        f"-H \"X-GitHub-Delivery: vm-resume-$i\" -H 'X-Hub-Signature-256: sha256={sig}' "
+        "--data-binary @/tmp/payload.json; sleep 0.1; done) >/dev/null 2>&1 &"
+      )
+      # a deploy that changes the readers, while nginx sends them the reads
+      switch_with_a_reader_up(f"{parent}/specialisation/readsRolled", "Octoflow reads", through)
+      machine.succeed(f"{site} | jq -e '.title == \"Octoflow reads\"'")
+      # the client has each of the 60 events once and in order, from two
+      # readers that started again under it
+      machine.wait_until_succeeds("test -e /tmp/resume-done", timeout=60)
+      ids = [int(line) for line in machine.succeed("cat /tmp/resume.ids").split()]
+      assert ids == list(range(start + 1, start + 61)), f"after {start} the client got {ids}"
+      # with one reader down, each request gets the other one
+      machine.succeed("systemctl stop octoflow-rs-serve")
+      for _ in range(6):
+        machine.succeed("curl -sf -m 2 -H 'Host: octoflow.test' http://127.0.0.1/health")
+      machine.succeed("systemctl start octoflow-rs-serve octoflow-sse")
+      machine.wait_for_open_port(8191)
+      machine.wait_for_open_port(8181)
 
     with subtest("a delivery passes while the shadow is down"):
       machine.succeed("systemctl stop octoflow-rs-ingest.socket octoflow-rs-ingest.service")
@@ -487,22 +582,21 @@ pkgs.testers.runNixOSTest {
         timeout=30,
       )
 
-    def next_sequence():
-      return int(machine.succeed("curl -sf http://127.0.0.1:9190/metrics | grep '^octoflow_wal_next_sequence ' | cut -d' ' -f2").strip())
-
-    def shadow_has(delivery):
-      return "(timeout 3 curl -sN 'http://127.0.0.1:8191/events?last=200&payload=none' || true) | grep -q '\"id\":\"" + delivery + "\"'"
 
     with subtest("after a power loss the shadow has what was packed and uses no sequence again"):
       machine.succeed("systemctl start octoflow-rs-ingest.socket octoflow-rs-ingest.service")
       machine.wait_for_open_port(9190)
       assert through_nginx("vm-packed") == "200"
       # packed, so on the disk: a segment closes after 2 seconds
-      machine.wait_until_succeeds("ls /var/lib/octoflow-rs/parquet | wc -l > /tmp/files; test $(ls /var/lib/octoflow-rs/wal | wc -l) = 1 && test $(stat -c %s /var/lib/octoflow-rs/wal/*) = 8", timeout=30)
+      machine.wait_until_succeeds("test $(ls /var/lib/octoflow-rs/wal | wc -l) = 1 && test $(stat -c %s /var/lib/octoflow-rs/wal/*) = 8", timeout=30)
       machine.wait_until_succeeds(shadow_has("vm-packed"), timeout=30)
       before = next_sequence()
-      # in the log only, and the kernel has not written it yet
+      # in the log only, and the kernel has not written it yet. A client
+      # saw it, with its sequence.
       assert through_nginx("vm-not-written") == "200"
+      machine.wait_until_succeeds(shadow_has("vm-not-written"), timeout=10)
+      seen = int(machine.succeed("(timeout 3 curl -sN 'http://127.0.0.1:8191/events?last=1&payload=none' || true) | grep '^id: ' | tail -1 | cut -c5-").strip())
+      assert seen == before, f"the client saw {seen}, the receiver gave {before}"
       machine.crash()
       machine.start()
       for unit in ["nats", "octoflow-webhook", "octoflow-rs-ingest", "octoflow-rs-serve", "nginx"]:

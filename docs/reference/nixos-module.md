@@ -23,7 +23,8 @@
 | `shadow.ingestListen` | string | `127.0.0.1:8190` | where the shadow receiver listens |
 | `shadow.serveListen` | string | `127.0.0.1:8191` | the SSE API of the shadow |
 | `shadow.secondServeListen` | string or null | `127.0.0.1:8192` | the address of a second reader; `null` runs one reader |
-| `shadow.memoryMax` | attrs of string | `ingest` 512M, `serve` 1G, `archive` 512M, `compact` 1G | the memory that each unit of the shadow may use, by its command, with no swap; past it the kernel stops that unit |
+| `shadow.serveReads` | bool | `false` | nginx sends the SSE API of `domain` to the readers of the shadow, and no longer to `sse.listen`; the event ids of the two differ |
+| `shadow.memoryMax` | attrs of string | `ingest` 256M, `serve` 1G, `archive` 128M, `compact` 1G | the memory that each unit of the shadow may use, by its command, with no swap; past it the kernel stops that unit |
 | `shadow.s3KeyPrefix` | string or null | `github-events-rs` | where the shadow uploads its Parquet files in `s3.bucket`; `null` uploads nothing |
 | `shadow.retentionDays` | number | `30` | days that an uploaded file stays on the disk; `0` keeps all |
 | `site.title` | string | `Octoflow` | `SITE_TITLE`, the name on the landing page |

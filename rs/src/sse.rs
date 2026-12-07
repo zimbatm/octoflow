@@ -250,10 +250,28 @@ async fn stream(
             let mut live = store.tx.subscribe();
             loop {
                 let (scan, f) = (store.clone(), filter.clone());
+                // held until the client has the chunk, see `Store::chunks`
+                let _chunk = if with_payload {
+                    tokio::select! {
+                        slot = store.chunks.clone().acquire_owned() => slot.ok(),
+                        _ = tx.closed() => return,
+                        _ = stop.changed() => return,
+                    }
+                } else {
+                    None
+                };
+                let Ok(share) = store.reads.clone().acquire_owned().await else {
+                    return;
+                };
                 let read = tokio::task::spawn_blocking(move || {
-                    let (seqs, reached) = scan.next_matches(&f, cursor, CHUNK);
-                    scan.fetch(&seqs)
-                        .map(|events| (events, reached, seqs.is_empty()))
+                    let _share = share;
+                    // without payloads a chunk is small in memory
+                    let chunk = if with_payload { CHUNK } else { 8 * CHUNK };
+                    let (seqs, reached) = scan.next_matches(&f, cursor, chunk);
+                    scan.fetch_some(&seqs, with_payload, crate::store::CHUNK_BYTES)
+                        .map(|(events, stopped)| {
+                            (events, stopped.unwrap_or(reached), seqs.is_empty())
+                        })
                 })
                 .await;
                 let (events, reached, done) = match read {

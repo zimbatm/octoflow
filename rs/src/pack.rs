@@ -9,9 +9,12 @@ use arrow_array::{
     Array, ArrayRef, Int64Array, RecordBatch, StringArray, TimestampMillisecondArray,
 };
 use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
-use parquet::arrow::arrow_reader::{ParquetRecordBatchReaderBuilder, RowSelection, RowSelector};
+use parquet::arrow::arrow_reader::{
+    ArrowReaderOptions, ParquetRecordBatchReaderBuilder, RowSelection, RowSelector,
+};
 use parquet::arrow::{ArrowWriter, ProjectionMask};
 use parquet::basic::{Compression, ZstdLevel};
+use parquet::file::metadata::PageIndexPolicy;
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use parquet::schema::types::ColumnPath;
 use std::fs::{self, File};
@@ -373,9 +376,14 @@ pub fn read_index(path: &Path) -> Result<Vec<IndexRow>> {
 }
 
 /// The rows at the given positions, which must rise.
-pub fn read_rows(path: &Path, first_seq: u64, rows: &[usize]) -> Result<Vec<(Event, Fields)>> {
+pub fn read_rows(
+    path: &Path,
+    first_seq: u64,
+    rows: &[usize],
+    payload: bool,
+) -> Result<Vec<(Event, Fields)>> {
     let mut out = Vec::with_capacity(rows.len());
-    scan(path, Some(rows), &mut |row, mut e, f| {
+    scan_columns(path, Some(rows), payload, &mut |row, mut e, f| {
         e.seq = first_seq + row as u64;
         out.push((e, f));
         Ok(())
@@ -391,8 +399,36 @@ pub fn scan(
     rows: Option<&[usize]>,
     each: &mut dyn FnMut(usize, Event, Fields) -> Result<()>,
 ) -> Result<()> {
+    scan_columns(path, rows, true, each)
+}
+
+/// As `scan`. Without `payload` the events come with an empty payload,
+/// and the file is read without its largest column.
+pub fn scan_columns(
+    path: &Path,
+    rows: Option<&[usize]>,
+    payload: bool,
+    each: &mut dyn FnMut(usize, Event, Fields) -> Result<()>,
+) -> Result<()> {
+    // with the page index a read of some rows takes the pages of those
+    // rows, and not the row group
+    let policy = if rows.is_some() {
+        PageIndexPolicy::Optional
+    } else {
+        PageIndexPolicy::Skip
+    };
+    let options = ArrowReaderOptions::new().with_page_index_policy(policy);
     let mut builder =
-        ParquetRecordBatchReaderBuilder::try_new(File::open(path)?)?.with_batch_size(256);
+        ParquetRecordBatchReaderBuilder::try_new_with_options(File::open(path)?, options)?
+            .with_batch_size(256);
+    if !payload {
+        let schema = builder.parquet_schema();
+        let keep: Vec<usize> = (0..schema.num_columns())
+            .filter(|i| schema.column(*i).name() != "payload")
+            .collect();
+        let mask = ProjectionMask::leaves(schema, keep);
+        builder = builder.with_projection(mask);
+    }
     if let Some(rows) = rows {
         let mut selectors = Vec::new();
         let mut at = 0;
@@ -422,7 +458,7 @@ pub fn scan(
             s("event")?,
             s("hook_id")?,
             s("hook_installation")?,
-            s("payload")?,
+            optional(&batch, "payload"),
         );
         let (repo, org, sender, action) = (
             s("repository")?,
@@ -440,7 +476,7 @@ pub fn scan(
                 event: event.value(i).to_string(),
                 hook_id: hook.value(i).to_string(),
                 hook_installation: inst.value(i).to_string(),
-                payload: payload.value(i).as_bytes().to_vec(),
+                payload: payload.map_or(Vec::new(), |p| p.value(i).as_bytes().to_vec()),
             };
             let f = Fields {
                 action: action.value(i).to_string(),
@@ -597,7 +633,7 @@ mod tests {
         assert_eq!(index[1].fields.number, 0);
         assert_eq!(index[7].fields.repository_id, "11");
 
-        let rows = read_rows(&path, 1, &[0, 1500, 2999]).unwrap();
+        let rows = read_rows(&path, 1, &[0, 1500, 2999], true).unwrap();
         assert_eq!(rows.len(), 3);
         for (e, f) in &rows {
             let want = &sent[(e.seq - 1) as usize];
@@ -606,6 +642,15 @@ mod tests {
                 (&want.id, &want.payload, want.received_at_ms)
             );
             assert_eq!(f, &extract(&e.event, &e.payload).unwrap());
+        }
+
+        // without the payload column: the same rows and fields
+        let light = read_rows(&path, 1, &[0, 1500, 2999], false).unwrap();
+        assert_eq!(light.len(), 3);
+        for ((e, f), (full, full_f)) in light.iter().zip(&rows) {
+            assert!(e.payload.is_empty());
+            assert_eq!((e.seq, &e.id, &e.event), (full.seq, &full.id, &full.event));
+            assert_eq!(f, full_f);
         }
         let mut n = 0;
         scan(&path, None, &mut |row, _, _| {

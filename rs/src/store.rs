@@ -12,6 +12,12 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
 
+const READS: usize = 4;
+/// Replays with payloads that hold a chunk at a time, each up to about
+/// `CHUNK_BYTES`: a client that reads slowly keeps its chunk in memory.
+const CHUNKS: usize = 16;
+pub const CHUNK_BYTES: usize = 4 << 20;
+
 #[derive(Clone, Copy, Debug)]
 pub struct Entry {
     pub seq: u64,
@@ -235,10 +241,27 @@ impl Inner {
         }
         self.by_user.retain(|_, list| !list.is_empty());
         self.threads.retain(|_, list| !list.is_empty());
-        // a link whose events are all gone
+        // A link lives as long as an event of its pull request is left
+        // between its first and its last one. The events of one head
+        // commit are together in the list of the pull request.
         let gone_seq = |seq: u64| gone.iter().any(|g| g.0 <= seq && seq <= g.1);
-        for links in self.heads.values_mut() {
-            links.retain(|link| !(gone_seq(link.1) && gone_seq(link.2)));
+        let threads = &self.threads;
+        for ((repo, _), links) in self.heads.iter_mut() {
+            links.retain_mut(|link| {
+                if !gone_seq(link.1) && !gone_seq(link.2) {
+                    return true;
+                }
+                let Some(list) = threads.get(&(Thread::Pr, *repo, link.0)) else {
+                    return false;
+                };
+                let lo = list.partition_point(|s| *s < link.1);
+                let hi = list.partition_point(|s| *s <= link.2);
+                if lo >= hi {
+                    return false;
+                }
+                (link.1, link.2) = (list[lo], list[hi - 1]);
+                true
+            });
         }
         self.heads.retain(|_, links| !links.is_empty());
     }
@@ -297,6 +320,8 @@ pub struct Stats {
 /// of the events that say so.
 type Link = (u32, u64, u64);
 
+type Rows = Vec<(Event, Fields)>;
+
 type Stamp = Option<(u64, Option<std::time::SystemTime>)>;
 
 fn stamp(path: &Path) -> Stamp {
@@ -343,6 +368,13 @@ pub struct Store {
     inner: RwLock<Inner>,
     user_skip: Vec<String>,
     pub tx: broadcast::Sender<Msg>,
+    /// A read of stored events takes a share. Each one holds the pages
+    /// that it decodes: without a bound, many clients that replay at the
+    /// same time take the memory and the processors of the reader.
+    pub reads: Arc<tokio::sync::Semaphore>,
+    /// A replay with payloads takes one for each chunk, from before the
+    /// read until the client has it all.
+    pub chunks: Arc<tokio::sync::Semaphore>,
 }
 
 impl Store {
@@ -361,6 +393,8 @@ impl Store {
             }),
             user_skip,
             tx: broadcast::channel(4096).0,
+            reads: Arc::new(tokio::sync::Semaphore::new(READS)),
+            chunks: Arc::new(tokio::sync::Semaphore::new(CHUNKS)),
         });
         let started = Instant::now();
         store.load_parquet(wal::list_parquet(data)?);
@@ -404,6 +438,21 @@ impl Store {
                 .map(|p| (p.0, p.1))
                 .collect()
         };
+        // A file that a wipe wrote again is read before the index
+        // changes, and its rows enter under the same lock that takes the
+        // old ones out. A replay never sees the index without them: it
+        // would go past their sequences and not come back.
+        let mut again = Vec::new();
+        for (first, last, path) in &files {
+            if gone.iter().any(|g| g.0 == *first) {
+                let read_at = stamp(path);
+                // one that cannot be read: the loop below reports it
+                if let Ok(rows) = pack::read_index(path) {
+                    again.push((*first, *last, path.clone(), read_at, rows));
+                }
+            }
+        }
+        let mut added = false;
         if !gone.is_empty() {
             let mut inner = self.inner.write().unwrap();
             inner.parquet.retain(|p| !gone.iter().any(|g| g.0 == p.0));
@@ -413,10 +462,24 @@ impl Store {
             inner
                 .entries
                 .retain(|e| !gone.iter().any(|g| g.0 <= e.seq && e.seq <= g.1));
-            inner.entries.shrink_to_fit();
             inner.drop_from_lists(&gone);
+            for (first, last, path, read_at, rows) in again {
+                for (i, row) in rows.iter().enumerate() {
+                    if !row.event.is_empty() {
+                        inner.add(first + i as u64, row.ts, &row.event, &row.fields);
+                    }
+                }
+                let at = inner.parquet.partition_point(|p| p.0 < first);
+                inner.stamps.insert(first, read_at);
+                inner.parquet.insert(at, (first, last, path));
+                added = true;
+            }
+            if added {
+                inner.entries.sort_by_key(|e| e.seq);
+                inner.sort_lists();
+            }
+            inner.entries.shrink_to_fit();
         }
-        let mut added = false;
         for (first, last, path) in files {
             let indexed = {
                 let inner = self.inner.read().unwrap();
@@ -761,48 +824,71 @@ impl Store {
     /// left the index since it was selected is left out; a file that
     /// cannot be read is an error, so that the caller does not go past
     /// its events.
-    pub fn fetch(&self, seqs: &[u64]) -> Result<Vec<(Event, Fields)>> {
-        let locs: Vec<Loc> = {
+    #[cfg(test)]
+    pub fn fetch(&self, seqs: &[u64], payload: bool) -> Result<Rows> {
+        Ok(self.fetch_some(seqs, payload, usize::MAX)?.0)
+    }
+
+    /// As `fetch`, and stops when the payloads that it holds pass
+    /// `budget` bytes. Then the second value is the last sequence that
+    /// it looked at: the rest of `seqs` is for the next call.
+    pub fn fetch_some(
+        &self,
+        seqs: &[u64],
+        payload: bool,
+        budget: usize,
+    ) -> Result<(Rows, Option<u64>)> {
+        let locs: Vec<(u64, Loc)> = {
             let inner = self.inner.read().unwrap();
             seqs.iter()
                 .filter_map(|&seq| {
                     let i = inner.parquet.partition_point(|p| p.1 < seq);
                     if let Some((first, _, path)) = inner.parquet.get(i).filter(|p| p.0 <= seq) {
-                        return Some(Loc::Parquet(path.clone(), *first, (seq - first) as usize));
+                        let loc = Loc::Parquet(path.clone(), *first, (seq - first) as usize);
+                        return Some((seq, loc));
                     }
                     let s = inner.segments.iter().rev().find(|s| s.first <= seq)?;
-                    Some(Loc::Wal(
-                        s.file.clone(),
-                        *s.offsets.get((seq - s.first) as usize)?,
-                    ))
+                    let offset = *s.offsets.get((seq - s.first) as usize)?;
+                    Some((seq, Loc::Wal(s.file.clone(), offset)))
                 })
                 .collect()
         };
         let mut out = Vec::with_capacity(locs.len());
-        let mut i = 0;
+        let (mut i, mut held) = (0, 0);
         while i < locs.len() {
-            match &locs[i] {
+            if held > budget {
+                return Ok((out, Some(locs[i - 1].0)));
+            }
+            match &locs[i].1 {
                 Loc::Wal(file, offset) => {
-                    let (event, _) = wal::read_record(file, *offset)?
+                    let (mut event, _) = wal::read_record(file, *offset)?
                         .ok_or_else(|| anyhow::anyhow!("a segment is shorter than its index"))?;
                     let fields = extract(&event.event, &event.payload).unwrap_or_default();
+                    if !payload {
+                        event.payload = Vec::new();
+                    }
+                    held += event.payload.len();
                     out.push((event, fields));
                     i += 1;
                 }
                 Loc::Parquet(path, first, _) => {
+                    // some rows of one file at a time, so that the budget
+                    // is looked at between them
                     let mut rows = Vec::new();
-                    while let Some(Loc::Parquet(p, _, row)) = locs.get(i) {
-                        if p != path {
+                    while let Some((_, Loc::Parquet(p, _, row))) = locs.get(i) {
+                        if p != path || (payload && rows.len() == 4) {
                             break;
                         }
                         rows.push(*row);
                         i += 1;
                     }
-                    out.append(&mut pack::read_rows(path, *first, &rows)?);
+                    let mut read = pack::read_rows(path, *first, &rows, payload)?;
+                    held += read.iter().map(|r| r.0.payload.len()).sum::<usize>();
+                    out.append(&mut read);
                 }
             }
         }
-        Ok(out)
+        Ok((out, None))
     }
 }
 
@@ -869,7 +955,7 @@ mod tests {
 
         let seqs = all(&store);
         assert_eq!(seqs, (1..=152).collect::<Vec<u64>>());
-        let events = store.fetch(&seqs).unwrap();
+        let events = store.fetch(&seqs, true).unwrap();
         assert_eq!(events.len(), 152);
         for (i, (e, _)) in events.iter().enumerate() {
             assert_eq!((e.seq, &e.id), (i as u64 + 1, &format!("delivery-{i}")));
@@ -901,6 +987,42 @@ mod tests {
     }
 
     #[test]
+    fn a_fetch_stops_at_its_budget_and_says_where() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut w = Writer::open(dir.path()).unwrap();
+        for n in 0..40 {
+            w.append(sample(n)).unwrap();
+        }
+        let seg = rotated(&mut w);
+        pack::pack_segment(dir.path(), &seg).unwrap();
+        for n in 40..60 {
+            w.append(sample(n)).unwrap();
+        }
+        let store = Store::open(dir.path(), Vec::new()).unwrap();
+        let seqs: Vec<u64> = (1..=60).collect();
+        let one = sample(0).payload.len();
+
+        // from the packed file and from the log, in pieces: no event
+        // twice and none left out
+        let (mut after, mut got) = (0, Vec::new());
+        loop {
+            let rest: Vec<u64> = seqs.iter().copied().filter(|s| *s > after).collect();
+            let (events, stopped) = store.fetch_some(&rest, true, 5 * one).unwrap();
+            assert!(events.len() <= 9, "{} events in one piece", events.len());
+            got.extend(events.iter().map(|e| e.0.seq));
+            match stopped {
+                Some(seq) => after = seq,
+                None => break,
+            }
+        }
+        assert_eq!(got, seqs);
+
+        // without payloads nothing counts, and the log rows have none
+        let (events, stopped) = store.fetch_some(&seqs, false, 0).unwrap();
+        assert_eq!((events.len(), stopped), (60, None));
+        assert!(events.iter().all(|e| e.0.payload.is_empty()));
+    }
+    #[test]
     fn a_segment_that_is_packed_before_it_is_followed_is_not_lost() {
         let dir = tempfile::tempdir().unwrap();
         let mut w = Writer::open(dir.path()).unwrap();
@@ -923,7 +1045,7 @@ mod tests {
             assert!(Instant::now() < until, "the index has {:?}", all(&store));
             std::thread::sleep(Duration::from_millis(20));
         }
-        let events = store.fetch(&[1, 2]).unwrap();
+        let events = store.fetch(&[1, 2], true).unwrap();
         assert_eq!(
             (&events[0].0.id, &events[1].0.id),
             (&"delivery-0".to_string(), &"delivery-1".to_string())
@@ -959,7 +1081,7 @@ mod tests {
         assert!(seg.with_extension("damaged").exists());
         std::thread::sleep(Duration::from_millis(600));
         assert_eq!(all(&store), vec![1, 4]);
-        assert_eq!(store.fetch(&[1, 4]).unwrap().len(), 2);
+        assert_eq!(store.fetch(&[1, 4], true).unwrap().len(), 2);
     }
 
     #[test]
@@ -996,12 +1118,12 @@ mod tests {
             assert!(Instant::now() < until, "the index has {:?}", all(&store));
             std::thread::sleep(Duration::from_millis(20));
         }
-        assert_eq!(store.fetch(&[1, 3]).unwrap().len(), 1);
+        assert_eq!(store.fetch(&[1, 3], true).unwrap().len(), 1);
 
         // a file that is in the index and cannot be read is an error,
         // so a replay does not go past its events
         std::fs::write(&files[1], b"not a parquet file").unwrap();
-        assert!(store.fetch(&[3]).is_err());
+        assert!(store.fetch(&[3], true).is_err());
     }
 
     #[test]
@@ -1129,7 +1251,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert_eq!(store.next_matches(&user, 0, 10).0, Vec::<u64>::new());
-        assert_eq!(store.fetch(&[1, 2, 4]).unwrap().len(), 3);
+        assert_eq!(store.fetch(&[1, 2, 4], true).unwrap().len(), 3);
     }
 
     #[test]

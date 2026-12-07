@@ -7,7 +7,8 @@
     blueprint.inputs.nixpkgs.follows = "nixpkgs";
   };
 
-  outputs = inputs: 
+  outputs =
+    inputs:
     let
       # checks are built by nixbot.numtide.com, which has x86_64-linux
       # builders; the VM test needs Linux anyway
@@ -18,8 +19,10 @@
     in
     # nix-eval-jobs calls a flake that has __functor, and blueprint adds one
     # that needs a lib/ this repository does not have
-    removeAttrs blueprintOutputs [ "__functor" ] // {
-      devShells = inputs.nixpkgs.lib.genAttrs [ "x86_64-linux" "aarch64-linux" "aarch64-darwin" ] (system:
+    removeAttrs blueprintOutputs [ "__functor" ]
+    // {
+      devShells = inputs.nixpkgs.lib.genAttrs [ "x86_64-linux" "aarch64-linux" "aarch64-darwin" ] (
+        system:
         let
           pkgs = inputs.nixpkgs.legacyPackages.${system};
         in

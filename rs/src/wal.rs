@@ -274,8 +274,12 @@ impl Writer {
         let segments = list_segments(data)?;
         fs::create_dir_all(state_dir(data))?;
         // also where an older version left the mark
-        let mut clean = fs::remove_file(clean_marker(data)).is_ok()
-            | fs::remove_file(data.join("clean")).is_ok();
+        let old_place = fs::remove_file(data.join("clean")).is_ok();
+        if old_place {
+            // gone for good, as the mark in the state directory below
+            File::open(data)?.sync_all()?;
+        }
+        let mut clean = fs::remove_file(clean_marker(data)).is_ok() | old_place;
         let fresh = files.is_empty() && segments.is_empty();
         // The mark is gone for good before the first delivery: if it came
         // back after a power loss, the start would trust it and give the
@@ -529,6 +533,22 @@ mod tests {
         assert_eq!(w.append(sample(10)).unwrap(), 3 + UNCLEAN_JUMP);
     }
 
+    #[test]
+    fn the_mark_of_a_clean_stop_counts_where_an_older_version_left_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut w = Writer::open(dir.path()).unwrap();
+        assert_eq!(w.append(sample(0)).unwrap(), 1);
+        w.close().unwrap();
+        drop(w);
+        fs::rename(clean_marker(dir.path()), dir.path().join("clean")).unwrap();
+        let mut w = Writer::open(dir.path()).unwrap();
+        assert_eq!(
+            w.append(sample(1)).unwrap(),
+            2,
+            "no jump after a clean stop"
+        );
+        assert!(!dir.path().join("clean").exists());
+    }
     #[test]
     fn a_second_unclean_start_does_not_go_back_over_the_jump() {
         let dir = tempfile::tempdir().unwrap();

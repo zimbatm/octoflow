@@ -121,6 +121,9 @@ enum Command {
             hide_env_values = true
         )]
         secret: String,
+        /// Deliveries in a second; without it, as fast as the receiver answers
+        #[arg(long)]
+        rate: Option<u32>,
         files: Vec<PathBuf>,
     },
     /// Write one Parquet file per UTC day to S3, from the packed files
@@ -203,7 +206,7 @@ enum Command {
     },
 }
 
-fn replay(to: &str, secret: &str, files: &[PathBuf]) -> Result<()> {
+fn replay(to: &str, secret: &str, rate: Option<u32>, files: &[PathBuf]) -> Result<()> {
     let mut conn = std::net::TcpStream::connect(to).with_context(|| format!("connect to {to}"))?;
     conn.set_nodelay(true)?;
     let started = std::time::Instant::now();
@@ -225,6 +228,10 @@ fn replay(to: &str, secret: &str, files: &[PathBuf]) -> Result<()> {
                 hex::encode(mac.finalize().into_bytes()),
                 e.payload.len()
             );
+            if let Some(rate) = rate {
+                let due = std::time::Duration::from_secs_f64(sent as f64 / rate as f64);
+                std::thread::sleep(due.saturating_sub(started.elapsed()));
+            }
             conn.write_all(head.as_bytes())?;
             conn.write_all(&e.payload)?;
             let status = read_response(&mut conn)?;
@@ -488,7 +495,12 @@ fn main() -> Result<()> {
             };
             runtime()?.block_on(archive::run(cfg))
         }
-        Command::Replay { to, secret, files } => replay(&to, &secret, &files),
+        Command::Replay {
+            to,
+            secret,
+            rate,
+            files,
+        } => replay(&to, &secret, rate, &files),
         Command::Compact {
             data_dir,
             bucket,
