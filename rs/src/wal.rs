@@ -226,7 +226,7 @@ pub fn read_segment(path: &Path) -> Result<Segment> {
 }
 
 /// Sequences that a start leaves out after a stop that was not clean.
-/// A power loss takes the records since the last sync, and a client may
+/// A power loss takes the records that the kernel had not written, and a client may
 /// have seen them; their sequences must not name other events.
 pub const UNCLEAN_JUMP: u64 = 1_000_000;
 
@@ -246,7 +246,6 @@ pub struct Writer {
     /// segments that are complete and wait for the packer
     pub closed: Vec<PathBuf>,
     last_ts: i64,
-    dirty: bool,
     broken: bool,
 }
 
@@ -303,7 +302,6 @@ impl Writer {
             opened: Instant::now(),
             closed,
             last_ts,
-            dirty: false,
             broken: false,
         })
     }
@@ -317,8 +315,9 @@ impl Writer {
         let mut head = [0u8; 8];
         head[0..4].copy_from_slice(MAGIC);
         file.write_all(&head)?;
-        file.sync_all()?;
-        File::open(wal_dir(data))?.sync_all()?;
+        // no sync, here or after an append: GitHub does not send a delivery
+        // again, so a host that is down loses more than the kernel had not
+        // written yet. A start after such a stop leaves sequences unused.
         Ok((file, path))
     }
 
@@ -345,16 +344,7 @@ impl Writer {
         self.next_seq += 1;
         self.size += self.buf.len() as u64;
         self.count += 1;
-        self.dirty = true;
         Ok(e.seq)
-    }
-
-    pub fn sync(&mut self) -> Result<()> {
-        if self.dirty {
-            self.file.sync_data()?;
-            self.dirty = false;
-        }
-        Ok(())
     }
 
     /// Closes the segment and starts the next, unless it has no record.
@@ -363,7 +353,6 @@ impl Writer {
             self.opened = Instant::now();
             return Ok(());
         }
-        self.sync()?;
         self.next_segment()
     }
 
@@ -374,14 +363,13 @@ impl Writer {
         self.count = 0;
         self.opened = Instant::now();
         self.broken = false;
-        self.dirty = false;
         self.closed.push(std::mem::replace(&mut self.path, path));
         Ok(())
     }
 
     /// A stop after this loses nothing, and the next start knows it.
     pub fn close(&mut self) -> Result<()> {
-        self.sync()?;
+        self.file.sync_data()?;
         fs::write(clean_marker(&self.data), b"")?;
         File::open(&self.data)?.sync_all()?;
         Ok(())

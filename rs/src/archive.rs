@@ -130,7 +130,9 @@ pub async fn run(cfg: Config) -> Result<()> {
     loop {
         if let Err(e) = pass(&cfg, &store).await {
             metrics::inc("octoflow_archive_failures_total", &[]);
-            eprintln!("archive: {e:#}");
+            // the storage answers an error with a page of XML
+            let text = format!("{e:#}");
+            eprintln!("archive: {}", text.lines().next().unwrap_or_default());
         }
         tokio::select! {
             _ = &mut stop => return Ok(()),

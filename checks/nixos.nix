@@ -342,6 +342,14 @@ pkgs.testers.runNixOSTest {
         timeout=30,
       )
 
+    with subtest("the shadow read server stops at once with a client connected"):
+      machine.succeed("curl -sN http://127.0.0.1:8191/events >/dev/null 2>&1 &")
+      machine.wait_until_succeeds("curl -sf http://127.0.0.1:8191/stats | grep -c '\"total_clients\":1'")
+      machine.succeed("timeout 10 systemctl stop octoflow-rs-serve")
+      machine.fail("systemctl is-failed octoflow-rs-serve")
+      machine.succeed("systemctl start octoflow-rs-serve")
+      machine.wait_for_open_port(8191)
+
     with subtest("a delivery passes while the shadow is down"):
       machine.succeed("systemctl stop octoflow-rs-ingest.socket octoflow-rs-ingest.service")
       assert through_nginx("vm-shadow-down") == "200"

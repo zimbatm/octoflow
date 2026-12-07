@@ -215,9 +215,9 @@ pub fn read_index(path: &Path) -> Result<Vec<IndexRow>> {
             strings(&batch, "organization_id")?,
             strings(&batch, "sender_id")?,
         );
-        for i in 0..batch.num_rows() {
+        for (i, &time) in ts.iter().enumerate() {
             out.push(IndexRow {
-                ts: ts[i],
+                ts: time,
                 event: event.value(i).to_string(),
                 fields: Fields {
                     action: action.value(i).to_string(),
@@ -291,10 +291,10 @@ pub fn scan(
         );
         let (org_id, repo_id, sender_id) =
             (s("organization_id")?, s("repository_id")?, s("sender_id")?);
-        for i in 0..batch.num_rows() {
+        for (i, &time) in ts.iter().enumerate() {
             let e = Event {
                 seq: 0,
-                received_at_ms: ts[i],
+                received_at_ms: time,
                 id: id.value(i).to_string(),
                 event: event.value(i).to_string(),
                 hook_id: hook.value(i).to_string(),

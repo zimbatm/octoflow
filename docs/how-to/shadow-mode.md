@@ -63,7 +63,7 @@ fits a directory that `octoflow-rs replay` filled from those files.
 |---|---|
 | `systemctl stop`, a deploy | nothing; the socket holds the deliveries until the unit is back |
 | the process is killed | nothing that got a 200 |
-| the host loses power | the deliveries of the last second: the log is synced once per second, not per delivery |
+| the host loses power | the deliveries that the kernel had not written yet, some seconds: the receiver does not sync the log. A host that is down loses more than that, because GitHub does not send a delivery again |
 | a record of a segment is damaged on disk | that record and the ones after it in the segment; the packer keeps the segment as `*.damaged` |
 
 After a stop that was not clean, the next start leaves 1,000,000

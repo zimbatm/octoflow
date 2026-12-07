@@ -358,13 +358,10 @@ pub async fn run(cfg: Config) -> Result<()> {
 
     let timer = state.clone();
     std::thread::Builder::new()
-        .name("sync".into())
+        .name("rotate".into())
         .spawn(move || loop {
             std::thread::sleep(Duration::from_secs(1));
             let mut wal = timer.wal.lock().unwrap();
-            if let Err(e) = wal.sync() {
-                eprintln!("ingest: sync: {e:#}");
-            }
             if wal.opened.elapsed() >= Duration::from_secs(timer.cfg.rotate_secs) {
                 if let Err(e) = wal.rotate() {
                     eprintln!("ingest: rotate: {e:#}");

@@ -227,6 +227,30 @@ pub struct Stats {
     pub segments: usize,
 }
 
+/// Tells when the writer or the packer changed a file, so the reader
+/// does not look every few milliseconds. `None` when the kernel gives
+/// no watch; the reader then looks on a timer.
+fn watch(data: &Path) -> Option<std::sync::mpsc::Receiver<()>> {
+    use inotify::{Inotify, WatchMask};
+    let mut inotify = Inotify::init().ok()?;
+    let mask = WatchMask::MODIFY | WatchMask::CREATE | WatchMask::MOVED_TO | WatchMask::DELETE;
+    for dir in [wal::wal_dir(data), wal::parquet_dir(data)] {
+        inotify.watches().add(dir, mask).ok()?;
+    }
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    std::thread::Builder::new()
+        .name("watch".into())
+        .spawn(move || {
+            let mut buffer = [0u8; 4096];
+            // one wake for any number of events: the reader looks at all
+            while inotify.read_events_blocking(&mut buffer).is_ok() {
+                let _ = tx.try_send(());
+            }
+        })
+        .ok()?;
+    Some(rx)
+}
+
 /// The segment that the read side follows.
 struct Following {
     first: u64,
@@ -383,9 +407,12 @@ impl Store {
         use std::os::unix::fs::MetadataExt;
         let mut current: Option<Following> = None;
         let mut scanned = Instant::now() - Duration::from_secs(60);
+        let wake = watch(&self.data);
+        let mut woken = false;
         loop {
             let mut progressed = Self::drain(self, &mut current);
-            if !progressed && scanned.elapsed() >= Duration::from_millis(250) {
+            if !progressed && (woken || scanned.elapsed() >= Duration::from_millis(250)) {
+                woken = false;
                 scanned = Instant::now();
                 // the segments before the files: a segment that is packed
                 // and removed after this listing is in the files below
@@ -426,7 +453,15 @@ impl Store {
                 }
             }
             if !progressed {
-                std::thread::sleep(Duration::from_millis(50));
+                // a write or a new file wakes the thread; the wait is only
+                // a limit, for a file system that tells nothing
+                woken = match &wake {
+                    Some(rx) => rx.recv_timeout(Duration::from_secs(1)).is_ok(),
+                    None => {
+                        std::thread::sleep(Duration::from_millis(50));
+                        false
+                    }
+                };
             }
         }
     }
