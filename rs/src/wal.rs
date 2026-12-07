@@ -52,6 +52,12 @@ pub fn list_segments(data: &Path) -> Result<Vec<(u64, PathBuf)>> {
     Ok(out)
 }
 
+/// The first and the last sequence in the name of a packed file.
+pub fn parse_parquet_name(name: &str) -> Option<(u64, u64)> {
+    let (first, last) = name.strip_suffix(".parquet")?.split_once('-')?;
+    Some((first.parse().ok()?, last.parse().ok()?))
+}
+
 /// (first, last, path) of every packed file, oldest first.
 pub fn list_parquet(data: &Path) -> Result<Vec<(u64, u64, PathBuf)>> {
     let mut out = Vec::new();

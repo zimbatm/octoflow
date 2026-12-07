@@ -37,6 +37,7 @@ pkgs.testers.runNixOSTest {
         pkgs.jq
         pkgs.duckdb
         flake.packages.${pkgs.stdenv.hostPlatform.system}.default
+        flake.packages.${pkgs.stdenv.hostPlatform.system}.octoflow-rs
       ];
 
       systemd.services.rustfs = {
@@ -353,6 +354,52 @@ pkgs.testers.runNixOSTest {
         "(timeout 3 curl -sN 'http://127.0.0.1:8181/events/pr/111/7?last=10' || true) | grep -q '\"id\":\"vm-shadow-hangs\"'",
         timeout=30,
       )
+
+    rs = (
+      "OCTOFLOW_DATA_DIR=/var/lib/octoflow-rs S3_BUCKET=octoflow S3_ENDPOINT=http://127.0.0.1:9000 AWS_REGION=us-east-1 "
+      "AWS_ACCESS_KEY_ID=testkey AWS_SECRET_ACCESS_KEY=testsecret octoflow-rs"
+    )
+    s3get = "curl -sf --aws-sigv4 aws:amz:us-east-1:s3 --user testkey:testsecret http://127.0.0.1:9000/octoflow"
+
+    def shadow_pr_events():
+      return machine.succeed(
+        "(timeout 3 curl -sN 'http://127.0.0.1:8191/events/pr/111/7?last=100&payload=none' || true) | grep -c '^id:' || true"
+      ).strip()
+
+    with subtest("the shadow writes a daily file, and its unit runs in its sandbox"):
+      machine.succeed("systemctl start octoflow-rs-compact.service")
+      out = machine.succeed("journalctl -u octoflow-rs-compact -o cat | grep '^compact '")
+      assert "daily=none" in out, f"yesterday has no event: {out}"
+      # every delivery of the test is packed: a segment closes after 2 seconds
+      machine.wait_until_succeeds("test $(ls /var/lib/octoflow-rs/wal | wc -l) = 1 && test $(stat -c %s /var/lib/octoflow-rs/wal/*) = 8", timeout=30)
+      out = machine.succeed(f"{rs} compact --day $(date -u +%F)")
+      assert "daily=written" in out and "duplicates=0" in out, out
+      machine.succeed(f"{s3get}/github-events-rs-daily/$(date -u +%F).parquet -o /tmp/rs-daily.parquet")
+      rows = machine.succeed("duckdb -noheader -list -c \"select count(*), count(distinct id), count(*) filter (where repository = 'numtide/x') from '/tmp/rs-daily.parquet'\"").strip().split("|")
+      assert rows[0] == rows[1] and int(rows[2]) >= 3, f"daily file: {rows}"
+
+    with subtest("a wipe in the shadow takes a pull request off the disk, the bucket and the stream"):
+      before = shadow_pr_events()
+      assert int(before) >= 3, f"pull request 7 has {before} events in the shadow"
+      out = machine.succeed(f"{rs} wipe --repo 111 --pr 7 --dry-run")
+      assert f"wipe: {before} events" in out, out
+      assert shadow_pr_events() == before
+      machine.succeed(f"{rs} wipe --repo 111 --pr 7")
+      machine.wait_until_succeeds(
+        "test $((timeout 3 curl -sN 'http://127.0.0.1:8191/events/pr/111/7?last=100&payload=none' || true) | grep -c '^id:') = 0",
+        timeout=30,
+      )
+      machine.succeed(f"{s3get}/github-events-rs-daily/$(date -u +%F).parquet -o /tmp/rs-daily.parquet")
+      left = machine.succeed("duckdb -noheader -list -c \"select count(*) from '/tmp/rs-daily.parquet' where event like 'pull_request%'\"").strip()
+      assert left == "0", f"the daily file still has {left} events of the pull request"
+      # the files in the bucket are the wiped ones
+      machine.succeed("mkdir /tmp/rs-restore")
+      out = machine.succeed(f"{rs} restore --data-dir /tmp/rs-restore")
+      assert "restore: 0 files" not in out, out
+      left = machine.succeed("duckdb -noheader -list -c \"select count(*) from read_parquet('/tmp/rs-restore/parquet/*.parquet', union_by_name = true) where event like 'pull_request%'\"").strip()
+      assert left == "0", f"the bucket still has {left} events of the pull request"
+      # the other events are still there
+      machine.succeed("(timeout 3 curl -sN 'http://127.0.0.1:8191/events/type/push?last=5&payload=none' || true) | grep -q '\"id\":\"vm-big-shadow\"'")
 
     with subtest("the shadow read server stops at once with a client connected"):
       machine.succeed("curl -sN http://127.0.0.1:8191/events >/dev/null 2>&1 &")

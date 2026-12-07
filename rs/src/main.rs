@@ -1,3 +1,4 @@
+mod admin;
 mod archive;
 mod event;
 mod ingest;
@@ -18,6 +19,49 @@ use std::path::{Path, PathBuf};
 struct Cli {
     #[command(subcommand)]
     command: Command,
+}
+
+/// Where the packed files and the daily files are in S3.
+#[derive(clap::Args)]
+struct Bucket {
+    #[arg(long, env = "S3_BUCKET")]
+    bucket: Option<String>,
+    #[arg(long, env = "S3_ENDPOINT")]
+    endpoint: Option<String>,
+    #[arg(long, env = "AWS_REGION", default_value = "auto")]
+    region: String,
+    #[arg(long, env = "S3_KEY_PREFIX", default_value = "github-events-rs")]
+    prefix: String,
+    /// `{prefix}-daily` when not set
+    #[arg(long, env = "S3_DAILY_PREFIX")]
+    daily_prefix: Option<String>,
+}
+
+impl Bucket {
+    fn daily(&self) -> String {
+        self.daily_prefix
+            .clone()
+            .unwrap_or_else(|| format!("{}-daily", self.prefix))
+    }
+
+    fn open(&self) -> Result<object_store::aws::AmazonS3> {
+        let bucket = self.bucket.as_deref().context("S3_BUCKET is not set")?;
+        archive::open(bucket, self.endpoint.as_deref(), &self.region)
+    }
+}
+
+fn date(s: &str) -> Result<chrono::NaiveDate, String> {
+    chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d")
+        .map_err(|_| format!("{s:?} is not a date such as 2026-12-06"))
+}
+
+fn list(s: &Option<String>) -> Vec<String> {
+    s.as_deref()
+        .unwrap_or("")
+        .split(',')
+        .filter(|p| !p.is_empty())
+        .map(str::to_string)
+        .collect()
 }
 
 #[derive(Subcommand)]
@@ -78,6 +122,67 @@ enum Command {
         )]
         secret: String,
         files: Vec<PathBuf>,
+    },
+    /// Write one Parquet file per UTC day to S3, from the packed files
+    Compact {
+        #[arg(long, env = "OCTOFLOW_DATA_DIR")]
+        data_dir: PathBuf,
+        #[command(flatten)]
+        bucket: Bucket,
+        /// One day; without --day and --from, yesterday
+        #[arg(long, value_parser = date, conflicts_with = "from")]
+        day: Option<chrono::NaiveDate>,
+        #[arg(long, value_parser = date)]
+        from: Option<chrono::NaiveDate>,
+        /// Yesterday when not set
+        #[arg(long, value_parser = date, requires = "from")]
+        to: Option<chrono::NaiveDate>,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Download the packed files of S3 that the disk does not have; the
+    /// receiver must not run
+    Restore {
+        #[arg(long, env = "OCTOFLOW_DATA_DIR")]
+        data_dir: PathBuf,
+        #[command(flatten)]
+        bucket: Bucket,
+        /// Only the files of this day and later
+        #[arg(long, value_parser = date)]
+        from: Option<chrono::NaiveDate>,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Remove the selected events from the packed files, from S3 and from
+    /// the daily files; every selector given must match
+    Wipe {
+        #[arg(long, env = "OCTOFLOW_DATA_DIR")]
+        data_dir: PathBuf,
+        #[command(flatten)]
+        bucket: Bucket,
+        /// Delivery ids, separated by commas
+        #[arg(long)]
+        id: Option<String>,
+        /// Event types, separated by commas
+        #[arg(long)]
+        event: Option<String>,
+        #[arg(long)]
+        repo: Option<String>,
+        #[arg(long)]
+        org: Option<String>,
+        #[arg(long)]
+        user: Option<u64>,
+        #[arg(long)]
+        pr: Option<u64>,
+        #[arg(long)]
+        issue: Option<u64>,
+        #[arg(long, value_parser = date)]
+        from: Option<chrono::NaiveDate>,
+        /// The day of --from when not set
+        #[arg(long, value_parser = date, requires = "from")]
+        to: Option<chrono::NaiveDate>,
+        #[arg(long)]
+        dry_run: bool,
     },
     /// Compare a data directory with archive files of the same period, by
     /// delivery id: for two systems that got the same deliveries
@@ -381,6 +486,81 @@ fn main() -> Result<()> {
             runtime()?.block_on(archive::run(cfg))
         }
         Command::Replay { to, secret, files } => replay(&to, &secret, &files),
+        Command::Compact {
+            data_dir,
+            bucket,
+            day,
+            from,
+            to,
+            dry_run,
+        } => {
+            let last = to.unwrap_or_else(admin::yesterday);
+            let days: Vec<chrono::NaiveDate> = match (day, from) {
+                (Some(day), _) => vec![day],
+                (None, Some(from)) => from.iter_days().take_while(|d| *d <= last).collect(),
+                (None, None) => vec![admin::yesterday()],
+            };
+            let store = bucket.open()?;
+            runtime()?.block_on(admin::compact(
+                &data_dir,
+                &store,
+                &bucket.daily(),
+                &days,
+                dry_run,
+            ))
+        }
+        Command::Restore {
+            data_dir,
+            bucket,
+            from,
+            dry_run,
+        } => {
+            let store = bucket.open()?;
+            runtime()?.block_on(admin::restore(
+                &data_dir,
+                &store,
+                &bucket.prefix,
+                from,
+                dry_run,
+            ))
+        }
+        Command::Wipe {
+            data_dir,
+            bucket,
+            id,
+            event,
+            repo,
+            org,
+            user,
+            pr,
+            issue,
+            from,
+            to,
+            dry_run,
+        } => {
+            let selector = admin::Selector {
+                ids: list(&id),
+                events: list(&event),
+                repo,
+                org,
+                user,
+                pr,
+                issue,
+                from,
+                to,
+            };
+            // without a bucket only the disk is wiped
+            let store = bucket.bucket.is_some().then(|| bucket.open()).transpose()?;
+            let daily = bucket.daily();
+            let target = store.as_ref().map(|s| {
+                (
+                    s as &dyn object_store::ObjectStore,
+                    bucket.prefix.as_str(),
+                    Some(daily.as_str()),
+                )
+            });
+            runtime()?.block_on(admin::wipe(&data_dir, target, &selector, dry_run))
+        }
         Command::Compare {
             data_dir,
             margin_secs,

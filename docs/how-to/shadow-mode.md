@@ -115,8 +115,41 @@ $ quint run handover.qnt --invariant=safe --max-steps=60 --max-samples=200000
   The receiver knows the ids of the last 600,000 to 1,200,000
   deliveries, also after a start.
 
-## What the shadow does not do yet
+## Commands beside the units
 
+Each one reads the data directory and the bucket, with the settings of
+the units: `OCTOFLOW_DATA_DIR`, `S3_BUCKET`, `S3_ENDPOINT`, `AWS_REGION`,
+`S3_KEY_PREFIX` and the S3 credentials. None talks to a unit.
+
+| Command | Does |
+|---|---|
+| `octoflow-rs compact [--day DATE \| --from DATE [--to DATE]] [--dry-run]` | writes `{S3_KEY_PREFIX}-daily/{YYYY-MM-DD}.parquet` from the packed files on the disk: the events received on that UTC day, sorted by time and then id, each id once, in the columns of the daily file of the services. Without a day, yesterday. A second run writes the same file. With `s3.daily.enable`, the timer `octoflow-rs-compact` runs it at `s3.daily.onCalendar` |
+| `octoflow-rs restore [--from DATE] [--dry-run]` | downloads the packed files of the bucket that the disk does not have, for a host that lost its data directory. Stop `octoflow-rs-ingest` first: the command refuses a directory with log segments. The receiver then goes on after the last sequence of the files |
+| `octoflow-rs wipe [--id a,b] [--event a,b] [--repo ID] [--org ID] [--user ID] [--pr N] [--issue N] [--from DATE [--to DATE]] [--dry-run]` | removes the selected events from the packed files, from their objects in the bucket and from the daily files of their days. Every selector given must match, and one is required |
+
+What a wipe does and does not do:
+
+- A wiped row keeps its place and its time in the file and loses the
+  rest, so the sequences of the other events do not move. A client that
+  resumes after a wiped sequence misses nothing.
+- `octoflow-rs-serve` sees the new file and takes the events out of its
+  index; no restart is necessary.
+- An event that is still in a log segment is not wiped. The command
+  says how many there are and ends with an error; run it again after
+  the segment is packed, five minutes at most.
+- `--pr N` takes the events of the pull request and the CI events that
+  name it. A CI event that is on the route only by its head commit
+  stays; select it with `--id`.
+- `--user ID` takes every event that involves the user, as the user
+  route shows them.
+- The files of the Go services, in `s3.keyPrefix`, are not touched. Run
+  `octoflow wipe` for those.
+
+## What the shadow does not do yet
 
 - `refused` in `/status` has the deliveries that the shadow refused,
   not those of the receiver in front of GitHub.
+- It has no reader of the public Events API (`octoflow public-ingest`).
+- `restore` gets the files of the shadow back. It does not read the
+  archive of the Go services: the history before the shadow started is
+  not in it.

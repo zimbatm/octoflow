@@ -385,6 +385,112 @@ pub fn scan(
     Ok(())
 }
 
+/// Every row of a packed file, with the sequence that its place gives it.
+pub fn read_file(path: &Path, first_seq: u64) -> Result<Vec<(Event, Fields)>> {
+    let mut out = Vec::new();
+    scan(path, None, &mut |row, mut e, f| {
+        e.seq = first_seq + row as u64;
+        out.push((e, f));
+        Ok(())
+    })?;
+    Ok(out)
+}
+
+/// A row whose event was wiped: its place stays, so the sequences of
+/// the rows after it stay too.
+pub fn is_wiped(e: &Event) -> bool {
+    e.event.is_empty()
+}
+
+pub fn wiped(e: &Event) -> Event {
+    Event {
+        seq: e.seq,
+        received_at_ms: e.received_at_ms,
+        id: String::new(),
+        event: String::new(),
+        hook_id: String::new(),
+        hook_installation: String::new(),
+        payload: b"{}".to_vec(),
+    }
+}
+
+/// The file of one day for a public dataset: the columns of the daily
+/// file of the Go services, in their order, and nothing else.
+pub struct DailyWriter {
+    writer: ArrowWriter<File>,
+    schema: SchemaRef,
+    rows: usize,
+}
+
+impl DailyWriter {
+    pub fn create(path: &Path) -> Result<Self> {
+        let all = schema();
+        // the first 14 columns are those of the archive; the rest is for
+        // the index of this program
+        let schema: SchemaRef = Arc::new(Schema::new(all.fields()[..14].to_vec()));
+        let mut props = WriterProperties::builder()
+            .set_compression(Compression::ZSTD(ZstdLevel::try_new(3).unwrap()))
+            .set_max_row_group_row_count(None)
+            .set_data_page_size_limit(1 << 20);
+        for col in ["payload", "metadata"] {
+            let path = ColumnPath::from(col);
+            props = props
+                .set_column_statistics_enabled(path.clone(), EnabledStatistics::None)
+                .set_column_dictionary_enabled(path, false);
+        }
+        let writer =
+            ArrowWriter::try_new(File::create(path)?, schema.clone(), Some(props.build()))?;
+        Ok(Self {
+            writer,
+            schema,
+            rows: 0,
+        })
+    }
+
+    /// Writes the rows as one row group.
+    pub fn group(&mut self, rows: &[(Event, Fields)]) -> Result<()> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let text = |f: &dyn Fn(&(Event, Fields)) -> &str| -> ArrayRef {
+            Arc::new(StringArray::from_iter_values(rows.iter().map(f)))
+        };
+        let payloads: Vec<std::borrow::Cow<str>> = rows
+            .iter()
+            .map(|r| String::from_utf8_lossy(&r.0.payload))
+            .collect();
+        let columns: Vec<ArrayRef> = vec![
+            text(&|r| &r.0.id),
+            text(&|r| &r.0.event),
+            text(&|r| &r.0.hook_id),
+            text(&|r| &r.0.hook_installation),
+            Arc::new(TimestampMillisecondArray::from_iter_values(
+                rows.iter().map(|r| r.0.received_at_ms),
+            )),
+            Arc::new(StringArray::from_iter_values(payloads.iter())),
+            text(&|r| &r.1.repository),
+            text(&|r| &r.1.organization),
+            text(&|r| &r.1.sender),
+            text(&|r| &r.1.action),
+            text(&|r| &r.1.organization_id),
+            text(&|r| &r.1.repository_id),
+            text(&|r| &r.1.sender_id),
+            text(&|_| ""),
+        ];
+        self.writer
+            .write(&RecordBatch::try_new(self.schema.clone(), columns)?)?;
+        self.writer.flush()?;
+        self.rows += rows.len();
+        Ok(())
+    }
+
+    /// Closes the file and returns the number of its rows.
+    pub fn finish(self) -> Result<usize> {
+        self.writer.into_inner()?.sync_all()?;
+        Ok(self.rows)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

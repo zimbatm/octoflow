@@ -114,6 +114,8 @@ struct Inner {
     /// the pull requests of a head commit, from their own events; a CI
     /// event that names none finds its pull requests here
     heads: HashMap<(u64, String), Vec<u32>>,
+    /// the size and the time of each packed file when it was read
+    stamps: HashMap<u64, Stamp>,
     user_skip: Vec<String>,
 }
 
@@ -220,12 +222,11 @@ impl Inner {
         }
     }
 
-    /// After the oldest events left the index.
-    fn trim_lists(&mut self) {
-        let oldest = self.entries.first().map_or(u64::MAX, |e| e.seq);
+    /// After the events of these sequence ranges left the index.
+    fn drop_from_lists(&mut self, gone: &[(u64, u64)]) {
+        let left = |seq: &u64| !gone.iter().any(|g| g.0 <= *seq && *seq <= g.1);
         for list in self.by_user.values_mut().chain(self.threads.values_mut()) {
-            let gone = list.partition_point(|seq| *seq < oldest);
-            list.drain(..gone);
+            list.retain(left);
         }
         self.by_user.retain(|_, list| !list.is_empty());
         self.threads.retain(|_, list| !list.is_empty());
@@ -279,6 +280,13 @@ pub struct Stats {
     pub head: u64,
     pub files: usize,
     pub segments: usize,
+}
+
+type Stamp = Option<(u64, Option<std::time::SystemTime>)>;
+
+fn stamp(path: &Path) -> Stamp {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.len(), meta.modified().ok()))
 }
 
 /// Tells when the writer or the packer changed a file, so the reader
@@ -363,7 +371,12 @@ impl Store {
             inner
                 .parquet
                 .iter()
-                .filter(|p| !files.iter().any(|f| f.0 == p.0))
+                // gone from the disk, or written again by a wipe: its events
+                // leave the index, and the new file enters below
+                .filter(|p| {
+                    !files.iter().any(|f| f.0 == p.0)
+                        || inner.stamps.get(&p.0) != Some(&stamp(&p.2))
+                })
                 .map(|p| (p.0, p.1))
                 .collect()
         };
@@ -371,10 +384,13 @@ impl Store {
             let mut inner = self.inner.write().unwrap();
             inner.parquet.retain(|p| !gone.iter().any(|g| g.0 == p.0));
             inner
+                .stamps
+                .retain(|first, _| !gone.iter().any(|g| g.0 == *first));
+            inner
                 .entries
                 .retain(|e| !gone.iter().any(|g| g.0 <= e.seq && e.seq <= g.1));
             inner.entries.shrink_to_fit();
-            inner.trim_lists();
+            inner.drop_from_lists(&gone);
         }
         let mut added = false;
         for (first, last, path) in files {
@@ -405,6 +421,10 @@ impl Store {
             let mut inner = self.inner.write().unwrap();
             let in_order = first > inner.head();
             for (i, row) in rows.iter().enumerate() {
+                // a wiped row keeps its place in the file and is no event
+                if row.event.is_empty() {
+                    continue;
+                }
                 inner.add(first + i as u64, row.ts, &row.event, &row.fields);
                 added = true;
             }
@@ -414,6 +434,7 @@ impl Store {
                 inner.entries.dedup_by_key(|e| e.seq);
             }
             let at = inner.parquet.partition_point(|p| p.0 < first);
+            inner.stamps.insert(first, stamp(&path));
             inner.parquet.insert(at, (first, last, path));
             inner.segments.retain(|s| s.first != first);
         }
@@ -1032,6 +1053,42 @@ mod tests {
         assert_eq!(store.next_matches(&user(3), 0, 100).0, vec![1]);
         assert_eq!(store.next_matches(&user(9), 0, 100).0, vec![3]);
         assert_eq!(store.next_matches(&user(4), 0, 100).0, Vec::<u64>::new());
+    }
+
+    #[test]
+    fn a_wiped_event_leaves_the_index_of_a_running_reader() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut w = Writer::open(dir.path()).unwrap();
+        for n in 0..4 {
+            w.append(sample(n)).unwrap();
+        }
+        let seg = rotated(&mut w);
+        let file = pack::pack_segment(dir.path(), &seg).unwrap().unwrap();
+        let store = Store::open(dir.path(), Vec::new()).unwrap();
+        assert_eq!(all(&store), vec![1, 2, 3, 4]);
+        let user = Filter {
+            user: Some(102),
+            ..Default::default()
+        };
+        assert_eq!(store.next_matches(&user, 0, 10).0, vec![3]);
+
+        // what a wipe does: the same file again, with one row blank
+        let mut events: Vec<Event> = pack::read_file(&file, 1)
+            .unwrap()
+            .into_iter()
+            .map(|r| r.0)
+            .collect();
+        events[2] = pack::wiped(&events[2]);
+        std::thread::sleep(Duration::from_millis(20));
+        pack::write_file(&wal::parquet_dir(dir.path()), &events).unwrap();
+
+        let until = Instant::now() + Duration::from_secs(10);
+        while all(&store) != vec![1, 2, 4] {
+            assert!(Instant::now() < until, "the index has {:?}", all(&store));
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(store.next_matches(&user, 0, 10).0, Vec::<u64>::new());
+        assert_eq!(store.fetch(&[1, 2, 4]).unwrap().len(), 3);
     }
 
     #[test]
