@@ -140,7 +140,7 @@ the units: `OCTOFLOW_DATA_DIR`, `S3_BUCKET`, `S3_ENDPOINT`, `AWS_REGION`,
 
 | Command | Does |
 |---|---|
-| `octoflow-rs compact [--day DATE \| --from DATE [--to DATE]] [--dry-run]` | writes `{S3_KEY_PREFIX}-daily/{YYYY-MM-DD}.parquet` from the packed files on the disk: the events received on that UTC day, sorted by time and then id, each id once, in the columns of the daily file of the services. Without a day, yesterday. A second run writes the same file. With `s3.daily.enable`, the timer `octoflow-rs-compact` runs it at `s3.daily.onCalendar` |
+| `octoflow-rs compact [--day DATE \| --from DATE [--to DATE]] [--dry-run]` | writes `{S3_KEY_PREFIX}-daily/{YYYY-MM-DD}.parquet` from the packed files on the disk: the events received on that UTC day, sorted by time and then id, each id once, in the columns of the daily file of the services. Without a day, yesterday and the days of the week before it that have no file. A second run writes the same file. With `s3.daily.enable`, the timer `octoflow-rs-compact` runs it at `s3.daily.onCalendar` |
 | `octoflow-rs restore [--from DATE] [--dry-run]` | downloads the packed files of the bucket that the disk does not have, for a host that lost its data directory. Stop `octoflow-rs-ingest` first: the command refuses a directory with log segments. The receiver then goes on after the last sequence of the files |
 | `octoflow-rs wipe [--id a,b] [--event a,b] [--repo ID] [--org ID] [--user ID] [--pr N] [--issue N] [--from DATE [--to DATE]] [--dry-run]` | removes the selected events from the packed files, from their objects in the bucket and from the daily files of their days. Every selector given must match, and one is required |
 
@@ -151,6 +151,13 @@ What a wipe does and does not do:
   resumes after a wiped sequence misses nothing.
 - `octoflow-rs-serve` sees the new file and takes the events out of its
   index; no restart is necessary.
+- For each file the object in the bucket changes first and the file on
+  the disk after it. A wipe that stops, for example when the bucket
+  does not answer, has changed nothing that a second run does not find
+  again; run it again until it ends without an error.
+- A day that has no event left has no daily file: the wipe removes it.
+- `compact`, `restore` and `wipe` take a lock on the data directory,
+  so one of them runs at a time.
 - An event that is still in a log segment is not wiped. The command
   says how many there are and ends with an error; run it again after
   the segment is packed, five minutes at most.
@@ -170,3 +177,11 @@ What a wipe does and does not do:
 - `restore` gets the files of the shadow back. It does not read the
   archive of the Go services: the history before the shadow started is
   not in it.
+- Packed files that a version before the user and link columns wrote
+  do not have them. Their events are on the repository and organization
+  routes, and miss on the user routes and as CI events of a pull
+  request, until the files leave the disk. A new data directory at the
+  switch avoids it.
+- A CI event gets the pull requests of its head commit when it enters
+  the index. If its pull request event enters later, which only a
+  reader that was behind can see, the link comes with the next start.

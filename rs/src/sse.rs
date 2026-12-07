@@ -105,6 +105,19 @@ impl Drop for Client {
     }
 }
 
+/// Queues a frame for the client. False when the client left, or when
+/// the server stops: a client that does not read must not hold a stop.
+async fn send(
+    tx: &mpsc::Sender<Result<Frame, Infallible>>,
+    stop: &mut tokio::sync::watch::Receiver<bool>,
+    frame: Frame,
+) -> bool {
+    tokio::select! {
+        sent = tx.send(Ok(frame)) => sent.is_ok(),
+        _ = stop.changed() => false,
+    }
+}
+
 enum Start {
     After(u64),
     Since(i64),
@@ -207,7 +220,7 @@ async fn stream(
             .retry(Duration::from_secs(5))
             .event("connected")
             .data(hello.to_string());
-        if tx.send(Ok(first)).await.is_err() {
+        if !send(&tx, &mut stop, first).await {
             return;
         }
         // the route as the Go server labels it: the kind, not the id
@@ -222,7 +235,7 @@ async fn stream(
         };
         let frame = |seq: u64, json: String| {
             metrics::inc("octoflow_sse_events_sent_total", &[("route", route)]);
-            Ok(Frame::default().id(seq.to_string()).data(json))
+            Frame::default().id(seq.to_string()).data(json)
         };
         let wanted = |ts: i64, action: &str| {
             not_before.is_none_or(|t| ts >= t)
@@ -253,18 +266,18 @@ async fn stream(
                         let end = Frame::default()
                             .event("error")
                             .data(r#"{"error":"a stored event could not be read"}"#);
-                        let _ = tx.send(Ok(end)).await;
+                        send(&tx, &mut stop, end).await;
                         return;
                     }
                     Err(_) => return,
                 };
                 for (e, f) in events {
-                    if wanted(e.received_at_ms, &f.action)
-                        && tx
-                            .send(frame(e.seq, to_json(&e, &f, with_payload)))
-                            .await
-                            .is_err()
-                    {
+                    // a wipe took the event between the look at the index
+                    // and the read of the file
+                    if crate::pack::is_wiped(&e) || !wanted(e.received_at_ms, &f.action) {
+                        continue;
+                    }
+                    if !send(&tx, &mut stop, frame(e.seq, to_json(&e, &f, with_payload))).await {
                         return;
                     }
                 }
@@ -286,17 +299,11 @@ async fn stream(
                             continue;
                         }
                         cursor = l.entry.seq;
-                        if store.matches_live(&filter, &l)
-                            && wanted(l.entry.ts, &l.fields.action)
-                            && tx
-                                .send(frame(
-                                    l.entry.seq,
-                                    to_json(&l.event, &l.fields, with_payload),
-                                ))
-                                .await
-                                .is_err()
-                        {
-                            return;
+                        if store.matches_live(&filter, &l) && wanted(l.entry.ts, &l.fields.action) {
+                            let json = to_json(&l.event, &l.fields, with_payload);
+                            if !send(&tx, &mut stop, frame(l.entry.seq, json)).await {
+                                return;
+                            }
                         }
                     }
                     // behind, or the index grew without a message: read it again

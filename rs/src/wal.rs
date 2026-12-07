@@ -277,8 +277,19 @@ impl Writer {
         let mut clean = fs::remove_file(clean_marker(data)).is_ok()
             | fs::remove_file(data.join("clean")).is_ok();
         let fresh = files.is_empty() && segments.is_empty();
+        // The mark is gone for good before the first delivery: if it came
+        // back after a power loss, the start would trust it and give the
+        // sequences of lost records to other events. Once per start, not
+        // on the path of a delivery.
+        File::open(state_dir(data))?.sync_all()?;
         let mut next_seq = files.last().map_or(1, |p| p.1 + 1);
-        let mut last_ts = 0;
+        // the time never goes back, also not behind the last packed event
+        // after a start with no segment
+        let mut last_ts = files
+            .last()
+            .and_then(|f| crate::pack::read_ids(&f.2).ok())
+            .and_then(|ids| ids.last().map(|row| row.1))
+            .unwrap_or(0);
         let mut closed = Vec::new();
         for (first, path) in segments {
             // the name of a segment is a promise too: an empty one after

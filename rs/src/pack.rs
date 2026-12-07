@@ -147,18 +147,31 @@ impl FileWriter {
         Ok(())
     }
 
-    /// Makes the file durable and gives it its name. `None` when no
-    /// event was written.
-    pub fn finish(self) -> Result<Option<PathBuf>> {
+    /// Makes the file durable under its temporary name, and says which
+    /// name it gets. `None` when no event was written. For a caller that
+    /// has something to do between the two, as a wipe has.
+    pub fn finish_unnamed(self) -> Result<Option<(PathBuf, PathBuf)>> {
         let Some((first, last)) = self.span else {
             drop(self.writer);
             fs::remove_file(&self.tmp)?;
             return Ok(None);
         };
         self.writer.into_inner()?.sync_all()?;
-        let path = self.dir.join(wal::parquet_name(first, last));
-        fs::rename(&self.tmp, &path)?;
-        File::open(&self.dir)?.sync_all()?;
+        Ok(Some((
+            self.tmp,
+            self.dir.join(wal::parquet_name(first, last)),
+        )))
+    }
+
+    /// Makes the file durable and gives it its name. `None` when no
+    /// event was written.
+    pub fn finish(self) -> Result<Option<PathBuf>> {
+        let dir = self.dir.clone();
+        let Some((tmp, path)) = self.finish_unnamed()? else {
+            return Ok(None);
+        };
+        fs::rename(&tmp, &path)?;
+        File::open(&dir)?.sync_all()?;
         Ok(Some(path))
     }
 }
@@ -167,6 +180,7 @@ impl FileWriter {
 const PART_BYTES: usize = 8 << 20;
 
 /// Writes the events as one file, atomically.
+#[cfg(test)]
 pub fn write_file(dir: &Path, events: &[Event]) -> Result<PathBuf> {
     let mut writer = FileWriter::create(dir)?;
     writer.write(events)?;

@@ -35,7 +35,7 @@ struct Ingest {
     pack: Mutex<mpsc::Sender<PathBuf>>,
     known: Mutex<Known>,
     /// the memory that the bodies of the requests may take at once, in KiB
-    budget: tokio::sync::Semaphore,
+    budget: Arc<tokio::sync::Semaphore>,
 }
 
 /// The deliveries that are stored, to store none twice: GitHub sends a
@@ -84,29 +84,30 @@ impl Known {
         self.now.insert(Self::key(id));
     }
 
-    /// The deliveries on disk, so a start does not forget them.
+    /// The deliveries on disk, so a start does not forget them. They are
+    /// added oldest first: when there are more than the sets hold, the
+    /// newest ones stay.
     fn load(data: &std::path::Path, pending: &[PathBuf], limit: usize) -> Result<Self> {
-        let mut known = Vec::new();
-        for path in pending {
-            known.extend(wal::read_segment(path)?.events.into_iter().map(|e| e.id));
-        }
-        // newest files first, until two sets are full
+        // the newest files first, until two sets are full
+        let mut packed = Vec::new();
         for (_, _, path) in wal::list_parquet(data)?.iter().rev() {
-            if known.len() >= 2 * limit {
+            if packed.len() >= 2 * limit {
                 break;
             }
             match pack::read_ids(path) {
-                Ok(ids) => {
-                    let mut ids: Vec<String> = ids.into_iter().map(|row| row.0).collect();
-                    ids.reverse();
-                    known.extend(ids);
-                }
+                Ok(ids) => packed.extend(ids.into_iter().rev().map(|row| row.0)),
                 Err(e) => eprintln!("ingest: {}: {e:#}", path.display()),
             }
         }
         let mut all = Self::new(limit);
-        for id in known.iter().rev() {
+        for id in packed.iter().rev() {
             all.add(id);
+        }
+        // the segments are newer than every file
+        for path in pending {
+            for event in wal::read_segment(path)?.events {
+                all.add(&event.id);
+            }
         }
         Ok(all)
     }
@@ -169,7 +170,7 @@ async fn webhook(State(s): State<Arc<Ingest>>, request: Request) -> Response {
         .unwrap_or(s.cfg.max_payload)
         .min(s.cfg.max_payload);
     let share = (declared / 1024 + 1).min(BODY_BUDGET_KIB) as u32;
-    let _share = s.budget.acquire_many(share).await;
+    let share = s.budget.clone().acquire_many_owned(share).await.ok();
     let mut seen = Seen::default();
     let (status, code, message) = match s.before_body(&headers) {
         Some(early) => early,
@@ -184,6 +185,9 @@ async fn webhook(State(s): State<Arc<Ingest>>, request: Request) -> Response {
                 let (s2, h2) = (s.clone(), headers.clone());
                 // the append waits for the disk; it must not hold a worker
                 tokio::task::spawn_blocking(move || {
+                    // the share goes when the body goes, not when the
+                    // request does: a sender that left must not free it
+                    let _share = share;
                     let mut seen = Seen::default();
                     let outcome = s2.receive(&h2, &body, &mut seen);
                     (outcome, seen)
@@ -449,7 +453,7 @@ pub async fn run(cfg: Config) -> Result<()> {
         cfg,
         wal: Mutex::new(writer),
         known: Mutex::new(known),
-        budget: tokio::sync::Semaphore::new(BODY_BUDGET_KIB),
+        budget: Arc::new(tokio::sync::Semaphore::new(BODY_BUDGET_KIB)),
         pack: Mutex::new(tx),
     });
 

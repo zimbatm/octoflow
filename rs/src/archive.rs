@@ -63,6 +63,12 @@ pub fn key_of(path: &Path, prefix: &str) -> Result<Key> {
     )))
 }
 
+/// What changes when a file is written again: its size or its time.
+fn stamp(path: &Path) -> Result<(u64, SystemTime)> {
+    let meta = fs::metadata(path)?;
+    Ok((meta.len(), meta.modified()?))
+}
+
 /// The bucket, with the credentials of the environment.
 pub fn open(
     bucket: &str,
@@ -88,12 +94,21 @@ pub async fn pass(cfg: &Config, store: &dyn ObjectStore) -> Result<()> {
             continue;
         }
         let key = key_of(path, &cfg.prefix)?;
-        let bytes = fs::read(path)?;
-        let size = bytes.len();
-        store
-            .put(&key, bytes.into())
-            .await
-            .with_context(|| format!("upload {key}"))?;
+        // A wipe may write the file again while it is on its way. Then
+        // the object would be the file from before the wipe: send it
+        // again, until what was sent is what is on the disk.
+        let size = loop {
+            let before = stamp(path)?;
+            let bytes = fs::read(path)?;
+            let size = bytes.len();
+            store
+                .put(&key, bytes.into())
+                .await
+                .with_context(|| format!("upload {key}"))?;
+            if stamp(path)? == before {
+                break size;
+            }
+        };
         write_cursor(&cfg.data, *last)?;
         metrics::inc("octoflow_archive_files_uploaded_total", &[]);
         metrics::add("octoflow_archive_bytes_uploaded_total", &[], size as f64);

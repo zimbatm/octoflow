@@ -387,6 +387,9 @@ pkgs.testers.runNixOSTest {
         timeout=30,
       )
 
+    # one date for the whole test: a run across midnight must not look for
+    # the file of another day
+    today = machine.succeed("date -u +%F").strip()
     rs = (
       "OCTOFLOW_DATA_DIR=/var/lib/octoflow-rs S3_BUCKET=octoflow S3_ENDPOINT=http://127.0.0.1:9000 AWS_REGION=us-east-1 "
       "AWS_ACCESS_KEY_ID=testkey AWS_SECRET_ACCESS_KEY=testsecret octoflow-rs"
@@ -404,9 +407,9 @@ pkgs.testers.runNixOSTest {
       assert "daily=none" in out, f"yesterday has no event: {out}"
       # every delivery of the test is packed: a segment closes after 2 seconds
       machine.wait_until_succeeds("test $(ls /var/lib/octoflow-rs/wal | wc -l) = 1 && test $(stat -c %s /var/lib/octoflow-rs/wal/*) = 8", timeout=30)
-      out = machine.succeed(f"{rs} compact --day $(date -u +%F)")
+      out = machine.succeed(f"{rs} compact --day {today}")
       assert "daily=written" in out and "duplicates=0" in out, out
-      machine.succeed(f"{s3get}/github-events-rs-daily/$(date -u +%F).parquet -o /tmp/rs-daily.parquet")
+      machine.succeed(f"{s3get}/github-events-rs-daily/{today}.parquet -o /tmp/rs-daily.parquet")
       rows = machine.succeed("duckdb -noheader -list -c \"select count(*), count(distinct id), count(*) filter (where repository = 'numtide/x') from '/tmp/rs-daily.parquet'\"").strip().split("|")
       assert rows[0] == rows[1] and int(rows[2]) >= 3, f"daily file: {rows}"
 
@@ -418,10 +421,12 @@ pkgs.testers.runNixOSTest {
       assert shadow_pr_events() == before
       machine.succeed(f"{rs} wipe --repo 111 --pr 7")
       machine.wait_until_succeeds(
-        "test $((timeout 3 curl -sN 'http://127.0.0.1:8191/events/pr/111/7?last=100&payload=none' || true) | grep -c '^id:') = 0",
+        # the reader answered, and it has no event of the pull request
+        "out=$(timeout 3 curl -sN 'http://127.0.0.1:8191/events/pr/111/7?last=100&payload=none' || true); "
+        "echo \"$out\" | grep -q '^event: connected' && test $(echo \"$out\" | grep -c '^id:') = 0",
         timeout=30,
       )
-      machine.succeed(f"{s3get}/github-events-rs-daily/$(date -u +%F).parquet -o /tmp/rs-daily.parquet")
+      machine.succeed(f"{s3get}/github-events-rs-daily/{today}.parquet -o /tmp/rs-daily.parquet")
       left = machine.succeed("duckdb -noheader -list -c \"select count(*) from '/tmp/rs-daily.parquet' where event like 'pull_request%'\"").strip()
       assert left == "0", f"the daily file still has {left} events of the pull request"
       # the files in the bucket are the wiped ones
@@ -449,6 +454,7 @@ pkgs.testers.runNixOSTest {
         for port in (8191, 8192)
       ]
       assert seen[0] == seen[1], f"the two readers differ: {seen}"
+      assert not seen[0].startswith("d41d8cd98f00b204e9800998ecf8427e"), "the readers sent no event"
       for unit in ["octoflow-rs-serve", "octoflow-rs-serve-2"]:
         limits = machine.succeed(f"systemctl show {unit} -p MemoryMax -p MemorySwapMax -p Type").split()
         assert sorted(limits) == ["MemoryMax=1073741824", "MemorySwapMax=0", "Type=notify"], f"{unit}: {limits}"
@@ -465,11 +471,12 @@ pkgs.testers.runNixOSTest {
       )
       machine.succeed("sleep 1; kill $(cat /tmp/reader-loop.pid)")
       machine.fail("test -s /tmp/reader-gap")
-      # the first reader starts the second one again from its ExecStartPost,
-      # which systemd runs after the ready signal: after the new process began
-      first_up = int(machine.succeed("systemctl show octoflow-rs-serve -p ExecMainStartTimestampMonotonic --value"))
+      # the second reader stops only after the first one, the new process,
+      # has its index and its port: the line that it logs then
+      listening = machine.succeed("journalctl -u octoflow-rs-serve -o short-monotonic --no-pager | grep 'serve: listening' | tail -1 | grep -oE '[0-9]+\.[0-9]+' | head -1").strip()
+      first_up = int(float(listening) * 1000000)
       second_down = int(machine.succeed("systemctl show octoflow-rs-serve-2 -p InactiveEnterTimestampMonotonic --value"))
-      assert second_down >= first_up, f"the second reader stopped at {second_down}, before the new first reader began at {first_up}"
+      assert second_down >= first_up, f"the second reader stopped at {second_down}, before the first one listened at {first_up}"
       machine.wait_for_open_port(8192)
 
     with subtest("a delivery passes while the shadow is down"):
@@ -532,6 +539,6 @@ pkgs.testers.runNixOSTest {
         timeout=60,
       )
       assert archive_metric("failures_total") == failures, "the backup failed after the owner of the data directory changed"
-      assert machine.succeed(f"{rs} compact --day $(date -u +%F)").count("daily=written") == 1
+      assert machine.succeed(f"{rs} compact --day {today}").count("daily=written") == 1
   '';
 }

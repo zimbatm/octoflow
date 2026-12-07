@@ -498,13 +498,15 @@ fn main() -> Result<()> {
             dry_run,
         } => {
             let last = to.unwrap_or_else(admin::yesterday);
+            let store = bucket.open()?;
+            let runtime = runtime()?;
             let days: Vec<chrono::NaiveDate> = match (day, from) {
                 (Some(day), _) => vec![day],
                 (None, Some(from)) => from.iter_days().take_while(|d| *d <= last).collect(),
-                (None, None) => vec![admin::yesterday()],
+                // the timer: also the days that it missed
+                (None, None) => runtime.block_on(admin::days_to_compact(&store, &bucket.daily())),
             };
-            let store = bucket.open()?;
-            runtime()?.block_on(admin::compact(
+            runtime.block_on(admin::compact(
                 &data_dir,
                 &store,
                 &bucket.daily(),

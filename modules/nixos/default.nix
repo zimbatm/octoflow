@@ -530,27 +530,23 @@ in
               } extra
             );
           second = cfg.shadow.secondServeListen != null;
-          # what the second reader runs with. systemd stops every unit of
-          # a restart before it starts one, so a restart of both readers
-          # leaves a moment with none. The first reader starts the second
-          # one again by itself, once it is ready, when this differs from
-          # what the second one started with.
-          version = builtins.hashString "sha256" (
-            builtins.toJSON {
-              package = "${cfg.shadow.package}";
-              environment = cfg.environment // siteEnvironment;
-              inherit (cfg.shadow) secondServeListen memoryMax;
-              metrics = cfg.metricsListen.rs-serve-2 or "";
-            }
-          );
-          stamp = "/run/octoflow-rs-serve-2.version";
+          # systemd stops every unit of a restart before it starts one, so
+          # a restart of both readers leaves a moment with none. A deploy
+          # restarts only the first reader. Once that one is ready it
+          # starts the second one again, when the unit file of the second
+          # one is not the one that it started with.
+          secondUnit = "/etc/systemd/system/octoflow-rs-serve-2.service";
+          started = "/run/octoflow-rs-serve-2.unit";
+          readlink = "${pkgs.coreutils}/bin/readlink";
         in
         {
           octoflow-rs-serve = reader cfg.shadow.serveListen (cfg.metricsListen.rs-serve or "") (
             lib.optionalAttrs second {
+              # a change of the second reader alone must reach it too
+              restartTriggers = [ config.systemd.units."octoflow-rs-serve-2.service".unit ];
               # "+": as root, outside the sandbox of the unit
               serviceConfig.ExecStartPost = "+${pkgs.writeShellScript "octoflow-rs-serve-roll" ''
-                if [ "$(cat ${stamp} 2>/dev/null)" = ${version} ]; then
+                if [ "$(cat ${started} 2>/dev/null)" = "$(${readlink} -f ${secondUnit})" ]; then
                   exit 0
                 fi
                 exec ${config.systemd.package}/bin/systemctl --no-block restart octoflow-rs-serve-2.service
@@ -565,7 +561,7 @@ in
                 # a deploy leaves it alone; the first reader starts it again
                 restartIfChanged = false;
                 serviceConfig.ExecStartPost = "+${pkgs.writeShellScript "octoflow-rs-serve-2-started" ''
-                  echo ${version} > ${stamp}
+                  ${readlink} -f ${secondUnit} > ${started}
                 ''}";
               };
         }

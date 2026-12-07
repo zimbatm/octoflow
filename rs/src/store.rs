@@ -113,7 +113,7 @@ struct Inner {
     threads: HashMap<(Thread, u64, u32), Vec<u64>>,
     /// the pull requests of a head commit, from their own events; a CI
     /// event that names none finds its pull requests here
-    heads: HashMap<(u64, String), Vec<u32>>,
+    heads: HashMap<(u64, String), Vec<Link>>,
     /// the size and the time of each packed file when it was read
     stamps: HashMap<u64, Stamp>,
     user_skip: Vec<String>,
@@ -167,9 +167,14 @@ impl Inner {
         if is_pr_type(event) && number > 0 {
             prs.push(number);
             if !f.head_sha.is_empty() {
+                // with the first and the last event that says so, to take
+                // the link away when those events leave the index
                 let of_head = self.heads.entry((repo, f.head_sha.clone())).or_default();
-                if !of_head.contains(&number) && of_head.len() < 16 {
-                    of_head.push(number);
+                let known = of_head.iter().position(|link| link.0 == number);
+                match known {
+                    Some(i) => of_head[i] = (number, of_head[i].1.min(seq), of_head[i].2.max(seq)),
+                    None if of_head.len() < 16 => of_head.push((number, seq, seq)),
+                    None => {}
                 }
             }
         } else if is_issue_type(event) && number > 0 {
@@ -183,7 +188,7 @@ impl Inner {
             prs = if f.prs.is_empty() {
                 self.heads
                     .get(&(repo, f.head_sha.clone()))
-                    .cloned()
+                    .map(|links| links.iter().map(|link| link.0).collect())
                     .unwrap_or_default()
             } else {
                 f.prs.clone()
@@ -230,6 +235,12 @@ impl Inner {
         }
         self.by_user.retain(|_, list| !list.is_empty());
         self.threads.retain(|_, list| !list.is_empty());
+        // a link whose events are all gone
+        let gone_seq = |seq: u64| gone.iter().any(|g| g.0 <= seq && seq <= g.1);
+        for links in self.heads.values_mut() {
+            links.retain(|link| !(gone_seq(link.1) && gone_seq(link.2)));
+        }
+        self.heads.retain(|_, links| !links.is_empty());
     }
 
     /// A name without refs/ is a branch: a push carries refs/heads/main,
@@ -281,6 +292,10 @@ pub struct Stats {
     pub files: usize,
     pub segments: usize,
 }
+
+/// A pull request of a head commit, and the first and the last sequence
+/// of the events that say so.
+type Link = (u32, u64, u64);
 
 type Stamp = Option<(u64, Option<std::time::SystemTime>)>;
 
@@ -356,9 +371,17 @@ impl Store {
             started.elapsed()
         );
         let tail = store.clone();
+        let (ready, caught_up) = std::sync::mpsc::channel();
         std::thread::Builder::new()
             .name("tail".into())
-            .spawn(move || tail.tail())?;
+            .spawn(move || tail.tail(Some(ready)))?;
+        // ready is when the index has the log too, not only the files: a
+        // reader that answers before that replays less than is on the disk
+        if caught_up.recv_timeout(Duration::from_secs(120)).is_err() {
+            eprintln!(
+                "store: the log is not read after 2 minutes; the reader answers without its end"
+            );
+        }
         Ok(store)
     }
 
@@ -402,7 +425,9 @@ impl Store {
                 }
                 inner
                     .entries
-                    .binary_search_by_key(&first, |e| e.seq)
+                    // its last row, not its first: the tail may have read
+                    // only a part of the segment when the file came
+                    .binary_search_by_key(&last, |e| e.seq)
                     .is_ok()
             };
             // a file whose events are not in the index: at the start, or a
@@ -489,11 +514,11 @@ impl Store {
         })
     }
 
-    fn tail(&self) {
+    fn tail(&self, mut caught_up: Option<std::sync::mpsc::Sender<()>>) {
         use std::os::unix::fs::MetadataExt;
         let mut current: Option<Following> = None;
         let mut scanned = Instant::now() - Duration::from_secs(60);
-        let wake = watch(&self.data);
+        let mut wake = watch(&self.data);
         let mut woken = false;
         loop {
             let mut progressed = Self::drain(self, &mut current);
@@ -524,6 +549,13 @@ impl Store {
                 let next = segments
                     .into_iter()
                     .find(|(first, _)| after.map_or(*first > head, |a| *first > a));
+                if next.is_none() {
+                    // every segment that was there is read: the index has
+                    // what the disk has
+                    if let Some(ready) = caught_up.take() {
+                        let _ = ready.send(());
+                    }
+                }
                 if let Some((first, path)) = next {
                     // the next segment exists, so the current one is whole
                     progressed = Self::drain(self, &mut current);
@@ -542,7 +574,15 @@ impl Store {
                 // a write or a new file wakes the thread; the wait is only
                 // a limit, for a file system that tells nothing
                 woken = match &wake {
-                    Some(rx) => rx.recv_timeout(Duration::from_secs(1)).is_ok(),
+                    Some(rx) => match rx.recv_timeout(Duration::from_secs(1)) {
+                        Ok(()) => true,
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => false,
+                        // the watch ended: look on a timer from now on
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                            wake = None;
+                            false
+                        }
+                    },
                     None => {
                         std::thread::sleep(Duration::from_millis(50));
                         false
