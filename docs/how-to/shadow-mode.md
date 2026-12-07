@@ -96,12 +96,15 @@ $ quint run handover.qnt --invariant=safe --max-steps=60 --max-samples=200000
   events of that branch. In the services it is a filter after delivery.
 - `since=` and `Last-Event-ID` go back as far as the files on disk,
   `shadow.retentionDays`.
+- A delivery that GitHub sends again under the same id is stored once.
+  The receiver knows the ids of the last 600,000 to 1,200,000
+  deliveries, also after a start.
 
 ## What the shadow does not do yet
 
 - The user route has only the events that the user sent. The services
   also route by author, assignee and reviewer.
 - The pull request route has no CI events.
-- A delivery that is sent twice is stored twice.
+
 - `refused` in `/status` has the deliveries that the shadow refused,
   not those of the receiver in front of GitHub.

@@ -172,6 +172,22 @@ fn numbers(batch: &RecordBatch) -> Option<&Int64Array> {
     batch.column_by_name("number")?.as_any().downcast_ref()
 }
 
+/// The delivery ids of a packed file, in order.
+pub fn read_ids(path: &Path) -> Result<Vec<String>> {
+    let builder = ParquetRecordBatchReaderBuilder::try_new(File::open(path)?)?;
+    let mask = ProjectionMask::columns(builder.parquet_schema(), ["id"]);
+    let mut out = Vec::new();
+    for batch in builder
+        .with_projection(mask)
+        .with_batch_size(8192)
+        .build()?
+    {
+        let batch = batch?;
+        out.extend(strings(&batch, "id")?.iter().flatten().map(str::to_string));
+    }
+    Ok(out)
+}
+
 /// One row of a packed file without its payload.
 pub struct IndexRow {
     pub ts: i64,

@@ -313,6 +313,18 @@ pkgs.testers.runNixOSTest {
       assert code == "400", f"not JSON: {code}"
       machine.wait_until_succeeds("sleep 11; curl -sf http://127.0.0.1:8191/status | jq -e '.refused_24h == 1'", timeout=40)
 
+    with subtest("the shadow stores a delivery that is sent twice once"):
+      for _ in range(2):
+        code = machine.succeed(
+          "curl -s -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:8190/webhook "
+          "-H 'Content-Type: application/json' -H 'X-GitHub-Event: pull_request' -H 'X-GitHub-Delivery: vm-twice' "
+          f"-H 'X-Hub-Signature-256: sha256={sig}' --data-binary @/tmp/payload.json"
+        ).strip()
+        assert code == "200", f"a delivery sent twice: {code}"
+      machine.succeed("curl -sf http://127.0.0.1:9190/metrics | grep -q 'organization=\"numtide\",status=\"duplicate\"} 1'")
+      out = machine.succeed("(timeout 3 curl -sN 'http://127.0.0.1:8191/events/pr/111/7?last=50&payload=none' || true) | grep -c '\"id\":\"vm-twice\"' || true").strip()
+      assert out == "1", f"vm-twice is in the stream {out} times"
+
     with subtest("a 2 MiB delivery reaches the shadow through nginx"):
       code = machine.succeed(
         "curl -s -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1/webhook -H 'Host: octoflow.test' "
