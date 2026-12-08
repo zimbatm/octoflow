@@ -36,7 +36,7 @@ pub fn yesterday() -> NaiveDate {
 /// One of these commands at a time on a data directory: two daily files
 /// of one day, or a wipe and the timer, would write over each other.
 /// The lock goes when the file closes.
-fn lock(data: &Path) -> Result<fs::File> {
+pub fn lock(data: &Path) -> Result<fs::File> {
     let file = lock_file(data)?;
     file.lock()?;
     Ok(file)

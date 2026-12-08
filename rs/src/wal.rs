@@ -249,6 +249,25 @@ fn clean_marker(data: &Path) -> PathBuf {
     state_dir(data).join("clean")
 }
 
+fn lowest_path(data: &Path) -> PathBuf {
+    state_dir(data).join("first.sequence")
+}
+
+/// The lowest sequence that the directory ever gave to an event. The
+/// retention takes the first files away; this stays.
+pub fn read_lowest(data: &Path) -> Result<u64> {
+    Ok(fs::read_to_string(lowest_path(data))?.trim().parse()?)
+}
+
+pub fn write_lowest(data: &Path, seq: u64) -> Result<()> {
+    let tmp = lowest_path(data).with_extension("tmp");
+    fs::write(&tmp, seq.to_string())?;
+    File::open(&tmp)?.sync_all()?;
+    fs::rename(&tmp, lowest_path(data))?;
+    File::open(state_dir(data))?.sync_all()?;
+    Ok(())
+}
+
 pub struct Writer {
     data: PathBuf,
     file: File,
@@ -267,7 +286,15 @@ pub struct Writer {
 impl Writer {
     /// Opens a new segment after everything on disk. The segments that
     /// were there are complete now; they are in `closed`.
+    #[cfg(test)]
     pub fn open(data: &Path) -> Result<Self> {
+        Self::open_from(data, 1)
+    }
+
+    /// As `open`. A directory with no event starts at sequence `first`:
+    /// a first sequence above 1 leaves room for an import to put older
+    /// events in front.
+    pub fn open_from(data: &Path, first: u64) -> Result<Self> {
         fs::create_dir_all(wal_dir(data))?;
         fs::create_dir_all(parquet_dir(data))?;
         let files = list_parquet(data)?;
@@ -286,7 +313,11 @@ impl Writer {
         // sequences of lost records to other events. Once per start, not
         // on the path of a delivery.
         File::open(state_dir(data))?.sync_all()?;
-        let mut next_seq = files.last().map_or(1, |p| p.1 + 1);
+        let mut next_seq = files.last().map_or(first.max(1), |p| p.1 + 1);
+        if fresh {
+            // for an import: below this sequence no file was ever
+            write_lowest(data, next_seq)?;
+        }
         // the time never goes back, also not behind the last packed event
         // after a start with no segment
         let mut last_ts = files
