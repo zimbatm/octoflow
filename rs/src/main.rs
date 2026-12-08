@@ -1,6 +1,7 @@
 mod admin;
 mod archive;
 mod event;
+mod import;
 mod ingest;
 mod metrics;
 mod pack;
@@ -86,6 +87,16 @@ enum Command {
         rotate_bytes: u64,
         #[arg(long, env = "OCTOFLOW_ROTATE_SECS", default_value_t = 300)]
         rotate_secs: u64,
+        /// The sequence of the first event of a data directory that has
+        /// none. Above 1 it leaves room for `import` to put older events
+        /// in front
+        #[arg(
+            long,
+            env = "OCTOFLOW_FIRST_SEQUENCE",
+            default_value_t = 1,
+            value_parser = clap::value_parser!(u64).range(1..=1_000_000_000_000_000)
+        )]
+        first_sequence: u64,
     },
     /// Serve the SSE API from the data directory
     Serve {
@@ -155,6 +166,29 @@ enum Command {
         from: Option<chrono::NaiveDate>,
         #[arg(long)]
         dry_run: bool,
+    },
+    /// Put the events of an archive that are older than those of the
+    /// data directory in front of them. The directory must have events and begin above
+    /// sequence 1 (ingest --first-sequence)
+    Import {
+        #[arg(long, env = "OCTOFLOW_DATA_DIR")]
+        data_dir: PathBuf,
+        #[command(flatten)]
+        bucket: Bucket,
+        /// Where the daily files of the archive are in the bucket
+        #[arg(
+            long,
+            env = "S3_SOURCE_DAILY_PREFIX",
+            default_value = "github-events-daily"
+        )]
+        source_daily_prefix: String,
+        /// The first day of the history; 30 days before the first event
+        /// of the directory when not set
+        #[arg(long, value_parser = date)]
+        from: Option<chrono::NaiveDate>,
+        /// Daily files on the disk, oldest first, in place of the bucket
+        #[arg(conflicts_with = "from")]
+        files: Vec<PathBuf>,
     },
     /// Remove the selected events from the packed files, from S3 and from
     /// the daily files; every selector given must match
@@ -456,6 +490,7 @@ fn main() -> Result<()> {
             allowed_orgs,
             rotate_bytes,
             rotate_secs,
+            first_sequence,
         } => {
             let cfg = ingest::Config {
                 data: data_dir,
@@ -470,6 +505,7 @@ fn main() -> Result<()> {
                 metrics_listen,
                 rotate_bytes,
                 rotate_secs,
+                first_seq: first_sequence,
             };
             runtime()?.block_on(ingest::run(cfg))
         }
@@ -525,6 +561,22 @@ fn main() -> Result<()> {
                 &days,
                 dry_run,
             ))
+        }
+        Command::Import {
+            data_dir,
+            bucket,
+            source_daily_prefix,
+            from,
+            files,
+        } => {
+            let store = bucket.bucket.is_some().then(|| bucket.open()).transpose()?;
+            let source = store.as_ref().map(|s| {
+                (
+                    s as &dyn object_store::ObjectStore,
+                    source_daily_prefix.as_str(),
+                )
+            });
+            runtime()?.block_on(import::import(&data_dir, source, &files, from))
         }
         Command::Restore {
             data_dir,

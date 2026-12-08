@@ -41,6 +41,12 @@ pub fn write_cursor(data: &Path, last: u64) -> Result<()> {
     fs::write(&tmp, last.to_string())?;
     fs::File::open(&tmp)?.sync_all()?;
     fs::rename(&tmp, cursor_path(data))?;
+    fs::File::open(wal::state_dir(data))?.sync_all()?;
+    // where an older version kept it: a position that cannot be read
+    // here must not fall back to that one
+    if fs::remove_file(data.join("archive.cursor")).is_ok() {
+        fs::File::open(data)?.sync_all()?;
+    }
     Ok(())
 }
 
@@ -81,17 +87,19 @@ pub fn open(
 }
 
 pub async fn pass(cfg: &Config, store: &dyn ObjectStore) -> Result<()> {
+    // For the whole pass, with the look at the position and at the files
+    // inside: a command changes files, and an import the position too.
+    // A wipe changes the object first and the file after it; a file
+    // read between the two would put the old object back.
+    let Some(_no_command) = crate::admin::shared_lock(&cfg.data)? else {
+        return Ok(());
+    };
     let mut cursor = read_cursor(&cfg.data);
     let files = wal::list_parquet(&cfg.data)?;
     for (_, last, path) in &files {
         if *last <= cursor {
             continue;
         }
-        // A wipe changes the object first and the file after it. A file
-        // that is read between the two would put the old object back.
-        let Some(_no_command) = crate::admin::shared_lock(&cfg.data)? else {
-            return Ok(());
-        };
         let key = key_of(path, &cfg.prefix)?;
         let bytes = fs::read(path)?;
         let size = bytes.len();
@@ -105,9 +113,9 @@ pub async fn pass(cfg: &Config, store: &dyn ObjectStore) -> Result<()> {
         cursor = *last;
         eprintln!("archive: {key} ({size} bytes)");
     }
-    // a command reads the files: none goes away under it
-    let no_command = crate::admin::shared_lock(&cfg.data)?;
-    if cfg.retention_days > 0 && no_command.is_some() {
+    // An import that began and did not finish goes on from its plan: no
+    // file of it leaves the disk until it is done.
+    if cfg.retention_days > 0 && !crate::import::plan_path(&cfg.data).exists() {
         let keep = Duration::from_secs(cfg.retention_days * 86400);
         // oldest first, and stop at the first file that stays, so the
         // files on disk are one range without a hole. The newest file

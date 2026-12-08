@@ -80,6 +80,8 @@ pkgs.testers.runNixOSTest {
         enable = true;
         domain = "octoflow.test";
         shadow.enable = true;
+        # room below the first event, for the import at the end
+        shadow.firstSequence = 1000000;
         environment = {
           NATS_STREAM_MAX_AGE = "30d";
           NATS_STREAM_COPY_MAX_AGE = "7d";
@@ -286,7 +288,7 @@ pkgs.testers.runNixOSTest {
       machine.wait_for_open_port(80)
       assert through_nginx("vm-shadow") == "200"
       machine.wait_until_succeeds(
-        "curl -sf http://127.0.0.1:8190/metrics | grep -q 'octoflow_webhook_requests_total{event_type=\"pull_request\",organization=\"numtide\",status=\"success\"} 1'",
+        "curl -sf http://127.0.0.1:8190/metrics | grep >/dev/null 'octoflow_webhook_requests_total{event_type=\"pull_request\",organization=\"numtide\",status=\"success\"} 1'",
         timeout=30,
       )
       machine.wait_until_succeeds(
@@ -295,18 +297,18 @@ pkgs.testers.runNixOSTest {
       )
       machine.wait_until_succeeds(
         "curl -sf --aws-sigv4 aws:amz:us-east-1:s3 --user testkey:testsecret 'http://127.0.0.1:9000/octoflow?list-type=2&prefix=github-events-rs/' "
-        "| grep -q '00000000000000000001-00000000000000000001.parquet'",
+        "| grep -q '00000000000001000000-00000000000001000000.parquet'",
         timeout=60,
       )
 
     with subtest("each shadow unit has the metrics that the services have"):
-      machine.succeed("curl -sf http://127.0.0.1:9190/metrics | grep -q 'octoflow_webhook_requests_total{event_type=\"pull_request\",organization=\"numtide\",status=\"success\"} 1'")
-      for name in ["octoflow_webhook_request_duration_seconds_count", "octoflow_webhook_payload_size_bytes_count", "octoflow_wal_next_sequence 2", "octoflow_pack_files_total 1"]:
-        machine.succeed(f"curl -sf http://127.0.0.1:9190/metrics | grep -q '^{name}'")
+      machine.succeed("curl -sf http://127.0.0.1:9190/metrics | grep >/dev/null 'octoflow_webhook_requests_total{event_type=\"pull_request\",organization=\"numtide\",status=\"success\"} 1'")
+      for name in ["octoflow_webhook_request_duration_seconds_count", "octoflow_webhook_payload_size_bytes_count", "octoflow_wal_next_sequence 1000001", "octoflow_pack_files_total 1"]:
+        machine.succeed(f"curl -sf http://127.0.0.1:9190/metrics | grep >/dev/null '^{name}'")
       for name in ["octoflow_sse_clients 0", "octoflow_stream_messages 1", "octoflow_stream_last_event_timestamp_seconds", "octoflow_store_files 1", "octoflow_sse_events_sent_total{route=\"pr\"} [1-9]"]:
-        machine.succeed(f"curl -sf http://127.0.0.1:9191/metrics | grep -q '^{name}'")
-      for name in ["octoflow_archive_files_uploaded_total 1", "octoflow_archive_cursor_sequence 1", "octoflow_archive_files_waiting 0"]:
-        machine.succeed(f"curl -sf http://127.0.0.1:9192/metrics | grep -q '^{name}'")
+        machine.succeed(f"curl -sf http://127.0.0.1:9191/metrics | grep >/dev/null '^{name}'")
+      for name in ["octoflow_archive_files_uploaded_total 1", "octoflow_archive_cursor_sequence 1000000", "octoflow_archive_files_waiting 0"]:
+        machine.succeed(f"curl -sf http://127.0.0.1:9192/metrics | grep >/dev/null '^{name}'")
       machine.succeed("curl -sf http://127.0.0.1:9191/healthz")
 
     with subtest("the shadow answers /site and /status as the SSE server does"):
@@ -340,7 +342,7 @@ pkgs.testers.runNixOSTest {
           f"-H 'X-Hub-Signature-256: sha256={sig}' --data-binary @/tmp/payload.json"
         ).strip()
         assert code == "200", f"a delivery sent twice: {code}"
-      machine.succeed("curl -sf http://127.0.0.1:9190/metrics | grep -q 'organization=\"numtide\",status=\"duplicate\"} 1'")
+      machine.succeed("curl -sf http://127.0.0.1:9190/metrics | grep >/dev/null 'organization=\"numtide\",status=\"duplicate\"} 1'")
       out = machine.succeed("(timeout 3 curl -sN 'http://127.0.0.1:8191/events/pr/111/7?last=50&payload=none' || true) | grep -c '\"id\":\"vm-twice\"' || true").strip()
       assert out == "1", f"vm-twice is in the stream {out} times"
 
@@ -619,7 +621,7 @@ pkgs.testers.runNixOSTest {
 
     with subtest("the units go on when the owner of the data directory is set back"):
       machine.wait_for_unit("octoflow-rs-archive.service")
-      machine.wait_until_succeeds("curl -sf http://127.0.0.1:9192/metrics | grep -q '^octoflow_archive_files_waiting 0'", timeout=60)
+      machine.wait_until_succeeds("curl -sf http://127.0.0.1:9192/metrics | grep >/dev/null '^octoflow_archive_files_waiting 0'", timeout=60)
       failures = archive_metric("failures_total")
       # what a tool that keeps the directory across boots does at each
       # activation, while the units run
@@ -629,10 +631,57 @@ pkgs.testers.runNixOSTest {
       machine.wait_until_succeeds(shadow_has("vm-owner"), timeout=30)
       machine.wait_until_succeeds(
         f"test $(curl -sf http://127.0.0.1:9192/metrics | awk '/^octoflow_archive_files_uploaded_total /{{print $2}}') -gt {uploaded} "
-        "&& curl -sf http://127.0.0.1:9192/metrics | grep -q '^octoflow_archive_files_waiting 0'",
+        "&& curl -sf http://127.0.0.1:9192/metrics | grep >/dev/null '^octoflow_archive_files_waiting 0'",
         timeout=60,
       )
       assert archive_metric("failures_total") == failures, "the backup failed after the owner of the data directory changed"
       assert machine.succeed(f"{rs} compact --day {today}").count("daily=written") == 1
+
+    with subtest("an import puts a history into the room below the first event, while the units run"):
+      # an archive of the day before: the events of the daily file of
+      # today, a day earlier and under other ids
+      machine.succeed(f"{s3get}/github-events-rs-daily/{today}.parquet -o /tmp/day.parquet")
+      machine.succeed(
+        "duckdb -c \"copy (select * replace (id || '-old' as id, (received_at - interval 1 day)::timestamp_ms as received_at) "
+        "from '/tmp/day.parquet') to '/tmp/history.parquet' (format parquet, compression zstd)\""
+      )
+      count = int(machine.succeed("duckdb -noheader -list -c \"select count(*) from '/tmp/history.parquet'\"").strip())
+      assert count > 100, f"the history has {count} events"
+      before = next_sequence()
+      pids = machine.succeed("systemctl show octoflow-rs-ingest octoflow-rs-serve octoflow-rs-serve-2 octoflow-rs-archive -p MainPID --value")
+      out = machine.succeed(f"{rs} import /tmp/history.parquet")
+      assert f"{count} events are in place" in out, out
+      # the receiver, the readers and the backup are the same processes,
+      # and the receiver is where it was
+      assert machine.succeed("systemctl show octoflow-rs-ingest octoflow-rs-serve octoflow-rs-serve-2 octoflow-rs-archive -p MainPID --value") == pids
+      assert next_sequence() == before
+      # both readers have the history without a restart: its sequences
+      # end right before the first event that was there, with no hole
+      for port in (8191, 8192):
+        machine.wait_until_succeeds(
+          f"test $((timeout 3 curl -sN 'http://127.0.0.1:{port}/events?since=2000-01-01T00:00:00Z&payload=none' || true) | grep -c -- '-old\"') = {count}",
+          timeout=60,
+        )
+      out = machine.succeed("(timeout 3 curl -sN 'http://127.0.0.1:8191/events?since=2000-01-01T00:00:00Z&payload=none' || true)")
+      ids = [int(line[4:]) for line in out.splitlines() if line.startswith("id: ")]
+      assert ids[:count] == list(range(1000000 - count, 1000000)), ids[:5]
+      assert ids[count] >= 1000000, ids[count]
+      assert ids == sorted(ids) and len(ids) == len(set(ids))
+      # a delivery after it is stored and packed as before
+      assert through_nginx("vm-after-import") == "200"
+      machine.wait_until_succeeds(shadow_has("vm-after-import"), timeout=30)
+      machine.wait_until_succeeds("test $(ls /var/lib/octoflow-rs/wal | wc -l) = 1 && test $(stat -c %s /var/lib/octoflow-rs/wal/*) = 8", timeout=30)
+      # the backup begins again and sends every file; a host that lost
+      # its disk gets from the bucket exactly the files that this one has
+      machine.wait_until_succeeds("curl -sf http://127.0.0.1:9192/metrics | grep >/dev/null '^octoflow_archive_files_waiting 0'", timeout=120)
+      machine.succeed(f"{rs} restore --data-dir /tmp/restored >&2")
+      here = machine.succeed("ls /var/lib/octoflow-rs/parquet")
+      there = machine.succeed("ls /tmp/restored/parquet")
+      assert set(here.split()) <= set(there.split()) and len(here.split()) > 3, f"on the disk:\n{here}\nin the bucket:\n{there}"
+      # a second run finds nothing to add
+      out = machine.succeed(f"{rs} import /tmp/history.parquet")
+      assert "nothing changed" in out, out
+      failed = machine.succeed("systemctl list-units 'octoflow-rs-*' --state=failed --no-legend | wc -l").strip()
+      assert failed == "0", "a shadow unit failed after the import"
   '';
 }

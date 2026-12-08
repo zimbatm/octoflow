@@ -166,6 +166,7 @@ the units: `OCTOFLOW_DATA_DIR`, `S3_BUCKET`, `S3_ENDPOINT`, `AWS_REGION`,
 |---|---|
 | `octoflow-rs compact [--day DATE \| --from DATE [--to DATE]] [--dry-run]` | writes `{S3_KEY_PREFIX}-daily/{YYYY-MM-DD}.parquet` from the packed files on the disk: the events received on that UTC day, sorted by time and then id, each id once, in the columns of the daily file of the services. Without a day, yesterday and the days of the week before it that have no file. A second run writes the same file. With `s3.daily.enable`, the timer `octoflow-rs-compact` runs it at `s3.daily.onCalendar` |
 | `octoflow-rs restore [--from DATE] [--dry-run]` | downloads the packed files of the bucket that the disk does not have, for a host that lost its data directory. Stop `octoflow-rs-ingest` first: the command refuses a directory with log segments. The receiver then goes on after the last sequence of the files |
+| `octoflow-rs import [--from DATE] [FILE...]` | puts the events of the daily files of the services that are older than those of the shadow in front of them; see [Import the history of the services](#import-the-history-of-the-services) |
 | `octoflow-rs wipe [--id a,b] [--event a,b] [--repo ID] [--org ID] [--user ID] [--pr N] [--issue N] [--from DATE [--to DATE]] [--dry-run]` | removes the selected events from the packed files, from their objects in the bucket and from the daily files of their days. Every selector given must match, and one is required |
 
 What a wipe does and does not do:
@@ -198,14 +199,100 @@ What a wipe does and does not do:
 - The files of the Go services, in `s3.keyPrefix`, are not touched. Run
   `octoflow wipe` for those.
 
+## Import the history of the services
+
+The shadow has the events since its first start. `octoflow-rs import`
+puts the events from before that in front of them, from the daily
+files of the services in the bucket (`{s3.keyPrefix}-daily`), so that
+`since=` and `last=N` go as far back as on the SSE server.
+
+A sequence is the place of an event in time, so the history needs
+sequences below the first event of the shadow. An import does not move
+the events that are there. It needs room below them:
+
+- `shadow.firstSequence`, for example `1000000000`, is the sequence of
+  the first event of a data directory that has none. Set it before the
+  first start.
+- A directory that began at sequence 1 has no room. Start a new one:
+  stop the units of the shadow, move `/var/lib/octoflow-rs` away, set
+  `shadow.firstSequence` and another `shadow.s3KeyPrefix`, and start
+  them. The events of the old directory are in the archive of the
+  services, so the import brings them back, when their daily file is
+  written.
+
+Then, with the settings of the units as for the other commands:
+
+```console
+$ octoflow-rs import [--from DATE]
+```
+
+It reads the daily files, from 30 days before the first event of the
+shadow or from `DATE`, to the day of that first event. It takes about
+10 seconds and 60 MB of memory for a day of nixpkgs. The units run
+meanwhile:
+
+- It only adds files, the newest first. At each moment the directory
+  has a part of the history with no hole.
+- Before it adds the first file it writes its plan to
+  `state/import.plan`: the first event that was there, and how many
+  events it adds. A run that stops is run again with the same source;
+  it finishes that plan and decides nothing again. The backup takes no
+  file from the disk while a plan is there.
+- A run with nothing to add changes nothing.
+- The readers see the new files and have the history in their index. A
+  stream that is open during the import does not get it; a new request
+  does. Start the readers again, one after the other, when it suits: a
+  reader that begins with the history links its events as they came.
+- The backup begins again at the first file and sends every file, in
+  some minutes; the objects that are in the bucket keep their names.
+- A file of the history has the age of its events, so it leaves the
+  disk after `shadow.retentionDays` as the other files.
+
+What it leaves out, and says in numbers:
+
+- the events from the time that the shadow has, from the millisecond
+  of its first event on;
+- an event that both have: the archive and the shadow took the first
+  events of the shadow each with its own clock, so the ids of the
+  first 10 minutes of the shadow are compared;
+- an event that comes again within 10 minutes, as in two daily files
+  at midnight.
+
+It stops with an error, and changes nothing, when:
+
+- the directory has no event yet: the receiver must have run for five
+  minutes;
+- the retention took the first files of the directory. The bucket has
+  them under their sequences, so the room below the next file is not
+  free. Import in the first `shadow.retentionDays` days of a directory;
+- a day of the archive is missing between two that are there, or the
+  first day that was asked for;
+- the files are not in the order of time;
+- the room below the first event is too small.
+
+Limits:
+
+- The day of the first event of the shadow must have its daily file.
+  The services write it after the day is over, so the import comes a
+  day after a start.
+- An event of the archive from the time that the shadow has is not
+  added, also when the shadow does not have it.
+- The daily files of the shadow, `{shadow.s3KeyPrefix}-daily`, do not
+  get the history by themselves. Run `octoflow-rs compact --from DATE`
+  for the days of the history, before the retention takes their files.
+- A directory from a version before this command has no record of its
+  lowest sequence, `state/first.sequence`. Start a new one.
+
+`octoflow-rs import FILE...` reads daily files from the disk, oldest
+first, in place of the bucket.
+
 ## What the shadow does not do yet
 
 - `refused` in `/status` has the deliveries that the shadow refused,
   not those of the receiver in front of GitHub.
 - It has no reader of the public Events API (`octoflow public-ingest`).
 - `restore` gets the files of the shadow back. It does not read the
-  archive of the Go services: the history before the shadow started is
-  not in it.
+  archive of the Go services; `import` does that.
 - Packed files that a version before the user and link columns wrote
   do not have them. Their events are on the repository and organization
   routes, and miss on the user routes and as CI events of a pull

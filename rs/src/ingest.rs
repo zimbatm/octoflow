@@ -25,6 +25,8 @@ pub struct Config {
     pub max_payload: usize,
     pub rotate_bytes: u64,
     pub rotate_secs: u64,
+    /// the sequence of the first event of a directory that has none
+    pub first_seq: u64,
     /// where /metrics is served apart from the receiver; empty for nowhere
     pub metrics_listen: String,
 }
@@ -405,7 +407,7 @@ pub async fn run(cfg: Config) -> Result<()> {
     if cfg.secret.is_empty() && std::env::var("WEBHOOK_ALLOW_UNSIGNED").as_deref() != Ok("true") {
         anyhow::bail!("WEBHOOK_SECRET is not set; set WEBHOOK_ALLOW_UNSIGNED=true to accept unsigned deliveries");
     }
-    let mut writer = wal::Writer::open(&cfg.data)?;
+    let mut writer = wal::Writer::open_from(&cfg.data, cfg.first_seq)?;
     // what a packer that was killed left behind
     for entry in std::fs::read_dir(wal::parquet_dir(&cfg.data))?.flatten() {
         if entry.file_name().to_string_lossy().starts_with(".tmp-") {

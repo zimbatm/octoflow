@@ -211,6 +211,12 @@ in
         default = false;
         description = "Whether nginx sends the SSE API of `domain` to the readers of the shadow, and no longer to `sse.listen`. The event ids of the two are not the same numbers: a client that comes back with a `Last-Event-ID` of the other one starts at a wrong place, once.";
       };
+      firstSequence = lib.mkOption {
+        type = lib.types.ints.positive;
+        default = 1;
+        example = 1000000000;
+        description = "The sequence of the first event of a data directory that has none. Above 1 it leaves room below: `octoflow-rs import` puts older events of an archive there. It changes nothing for a directory that has events.";
+      };
       memoryMax = lib.mkOption {
         type = lib.types.attrsOf lib.types.str;
         default = {
@@ -503,6 +509,7 @@ in
           # leaves the socket open, and it holds the deliveries meanwhile.
           stopIfChanged = false;
           environment.WEBHOOK_LISTEN_ADDR = cfg.shadow.ingestListen;
+          environment.OCTOFLOW_FIRST_SEQUENCE = toString cfg.shadow.firstSequence;
           environment.METRICS_LISTEN_ADDR = cfg.metricsListen.rs-ingest or "";
           serviceConfig =
             onlyThisHost
