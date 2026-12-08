@@ -582,6 +582,7 @@ impl Store {
         let mut current: Option<Following> = None;
         let mut scanned = Instant::now() - Duration::from_secs(60);
         let mut wake = watch(&self.data);
+        let files_dir = std::fs::metadata(wal::parquet_dir(&self.data)).map(|m| m.ino());
         let mut woken = false;
         loop {
             let mut progressed = Self::drain(self, &mut current);
@@ -590,6 +591,20 @@ impl Store {
                 scanned = Instant::now();
                 // the segments before the files: a segment that is packed
                 // and removed after this listing is in the files below
+                // An import put another directory in the place of the
+                // packed files, with other sequences for every event. The
+                // index is of no use; the unit starts the reader again.
+                let replaced = match (&files_dir, std::fs::metadata(wal::parquet_dir(&self.data))) {
+                    (Ok(before), Ok(now)) => *before != now.ino(),
+                    _ => false,
+                };
+                if replaced {
+                    eprintln!(
+                        "store: the packed files were replaced; the reader stops to start again"
+                    );
+                    #[cfg(not(test))]
+                    std::process::exit(75);
+                }
                 let segments = wal::list_segments(&self.data).unwrap_or_default();
                 match wal::list_parquet(&self.data) {
                     Ok(files) => {

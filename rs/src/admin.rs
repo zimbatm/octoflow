@@ -36,7 +36,7 @@ pub fn yesterday() -> NaiveDate {
 /// One of these commands at a time on a data directory: two daily files
 /// of one day, or a wipe and the timer, would write over each other.
 /// The lock goes when the file closes.
-fn lock(data: &Path) -> Result<fs::File> {
+pub fn lock(data: &Path) -> Result<fs::File> {
     let file = lock_file(data)?;
     file.lock()?;
     Ok(file)
@@ -64,25 +64,125 @@ pub fn shared_lock(data: &Path) -> Result<Option<fs::File>> {
     }
 }
 
+/// One side at a time: a receiver, or a command that gives the events
+/// other sequences. `waiting` is said once when the other side has it.
+pub fn receiver_lock(data: &Path, waiting: &str) -> Result<fs::File> {
+    fs::create_dir_all(wal::state_dir(data))?;
+    let path = wal::state_dir(data).join("receiver.lock");
+    let file = match fs::File::open(&path) {
+        Ok(file) => file,
+        Err(_) => fs::File::create(&path)?,
+    };
+    match file.try_lock() {
+        Ok(()) => {}
+        Err(fs::TryLockError::WouldBlock) => {
+            eprintln!("{waiting}");
+            file.lock()?;
+        }
+        Err(fs::TryLockError::Error(e)) => return Err(e).context("lock the data directory"),
+    }
+    Ok(file)
+}
+
+/// The receiver holds the lock until its process ends, not until its
+/// function returns: the thread that packs can still write then.
+pub fn receiver_running(data: &Path) -> Result<()> {
+    let lock = receiver_lock(
+        data,
+        "ingest: a command or another receiver works on the data directory; the start waits for it",
+    )?;
+    std::mem::forget(lock);
+    Ok(())
+}
+
+/// For a command that must not run beside the receiver. It waits until
+/// the receiver is stopped, and holds a new one back until it is done.
+pub fn receiver_stopped(data: &Path) -> Result<fs::File> {
+    receiver_lock(
+        data,
+        "the receiver runs. Stop its unit now, for example: systemctl stop octoflow-rs-ingest.service. This command waits, and systemd starts the receiver again with the next delivery.",
+    )
+}
+
+fn owed_compact_path(data: &Path) -> PathBuf {
+    wal::state_dir(data).join("compact.owed")
+}
+
+fn read_days(path: &Path) -> Result<BTreeSet<NaiveDate>> {
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeSet::new()),
+        // not "nothing is owed": the days would be forgotten
+        Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
+    };
+    text.lines()
+        .map(|l| NaiveDate::parse_from_str(l, "%Y-%m-%d").context("a day that is owed"))
+        .collect()
+}
+
+/// Whole or not at all: a file that is cut in the middle would lose the
+/// days that are in it already.
+fn write_days(path: &Path, days: &BTreeSet<NaiveDate>) -> Result<()> {
+    let text: String = days.iter().map(|d| format!("{d}\n")).collect();
+    let tmp = path.with_extension("tmp");
+    let mut file = fs::File::create(&tmp)?;
+    file.write_all(text.as_bytes())?;
+    file.sync_all()?;
+    fs::rename(&tmp, path)?;
+    fs::File::open(path.parent().context("a path with no directory")?)?.sync_all()?;
+    Ok(())
+}
+
+/// Days whose daily file the next run of the timer writes again: an
+/// import put events into them.
+pub fn owe_days(data: &Path, days: impl Iterator<Item = NaiveDate>) -> Result<()> {
+    let path = owed_compact_path(data);
+    let mut owed = read_days(&path)?;
+    owed.extend(days);
+    write_days(&path, &owed)
+}
+
+/// After the daily files of `days` are written.
+pub fn owed_done(data: &Path, days: &[NaiveDate]) -> Result<()> {
+    let path = owed_compact_path(data);
+    let mut owed = read_days(&path)?;
+    if owed.is_empty() {
+        return Ok(());
+    }
+    owed.retain(|day| !days.contains(day));
+    if owed.is_empty() {
+        fs::remove_file(&path)?;
+        return Ok(());
+    }
+    write_days(&path, &owed)
+}
+
 fn daily_key(daily: &str, day: NaiveDate) -> Key {
     Key::from(format!("{daily}/{day}.parquet"))
 }
 
-/// Yesterday, and the days of the week before it that have no daily
+/// Yesterday, the days that an import owes, and the days of the week
+/// before yesterday that have no daily
 /// file: a timer that missed some days catches up.
-pub async fn days_to_compact(store: &dyn ObjectStore, daily: &str) -> Vec<NaiveDate> {
-    let mut days = Vec::new();
+pub async fn days_to_compact(
+    data: &Path,
+    store: &dyn ObjectStore,
+    daily: &str,
+) -> Result<Vec<NaiveDate>> {
+    let mut days = read_days(&owed_compact_path(data))?;
     for back in (2..=7).rev() {
         let day = chrono::Utc::now().date_naive() - chrono::Days::new(back);
         if matches!(
             store.head(&daily_key(daily, day)).await,
             Err(object_store::Error::NotFound { .. })
         ) {
-            days.push(day);
+            days.insert(day);
         }
     }
-    days.push(yesterday());
-    days
+    days.insert(yesterday());
+    // not today: its file would be a part of the day
+    let today = chrono::Utc::now().date_naive();
+    Ok(days.into_iter().filter(|day| *day < today).collect())
 }
 
 /// Writes `{daily}/{day}.parquet` for each day from the packed files on
@@ -308,29 +408,11 @@ fn owed_days_path(data: &Path) -> PathBuf {
 }
 
 fn read_owed_days(data: &Path) -> Result<BTreeSet<NaiveDate>> {
-    let text = match fs::read_to_string(owed_days_path(data)) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeSet::new()),
-        // not "nothing is owed": the days would be forgotten
-        Err(e) => return Err(e).context("read the days that a wipe owes"),
-    };
-    text.lines()
-        .map(|l| NaiveDate::parse_from_str(l, "%Y-%m-%d").context("a day that a wipe owes"))
-        .collect()
+    read_days(&owed_days_path(data))
 }
 
-/// Whole or not at all: a file that is cut in the middle would lose the
-/// days of the files that are wiped already.
 fn write_owed_days(data: &Path, days: &BTreeSet<NaiveDate>) -> Result<()> {
-    let text: String = days.iter().map(|d| format!("{d}\n")).collect();
-    let path = owed_days_path(data);
-    let tmp = path.with_extension("tmp");
-    let mut file = fs::File::create(&tmp)?;
-    file.write_all(text.as_bytes())?;
-    file.sync_all()?;
-    fs::rename(&tmp, &path)?;
-    fs::File::open(wal::state_dir(data))?.sync_all()?;
-    Ok(())
+    write_days(&owed_days_path(data), days)
 }
 
 /// The matches of the selector in each log segment.
@@ -375,6 +457,12 @@ pub async fn wipe(
     let _lock = lock(data)?;
     // The segments before the files: a segment that is packed between
     // the two looks is then in the files. The other order would miss it.
+    // The files of a prepared import are a copy from before this wipe.
+    let staged = crate::import::import_dir(data);
+    if !dry_run && staged.exists() {
+        fs::remove_dir_all(&staged)?;
+        println!("wipe: a prepared import is removed: prepare it again after the wipe");
+    }
     let before = waiting_in_segments(data, selector)?;
     let dir = wal::parquet_dir(data);
     let (mut wiped, mut files) = (0, 0);

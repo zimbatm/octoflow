@@ -1352,6 +1352,7 @@ dependencies = [
  "hex",
  "hmac",
  "inotify",
+ "libc",
  "object_store",
  "parquet",
  "serde",

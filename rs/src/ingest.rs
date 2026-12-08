@@ -405,6 +405,11 @@ pub async fn run(cfg: Config) -> Result<()> {
     if cfg.secret.is_empty() && std::env::var("WEBHOOK_ALLOW_UNSIGNED").as_deref() != Ok("true") {
         anyhow::bail!("WEBHOOK_SECRET is not set; set WEBHOOK_ALLOW_UNSIGNED=true to accept unsigned deliveries");
     }
+    std::fs::create_dir_all(wal::state_dir(&cfg.data))?;
+    crate::admin::receiver_running(&cfg.data)?;
+    if crate::import::new_dir(&cfg.data).exists() {
+        anyhow::bail!("an import did not finish: run octoflow-rs import --apply again");
+    }
     let mut writer = wal::Writer::open(&cfg.data)?;
     // what a packer that was killed left behind
     for entry in std::fs::read_dir(wal::parquet_dir(&cfg.data))?.flatten() {

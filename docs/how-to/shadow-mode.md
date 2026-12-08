@@ -166,6 +166,7 @@ the units: `OCTOFLOW_DATA_DIR`, `S3_BUCKET`, `S3_ENDPOINT`, `AWS_REGION`,
 |---|---|
 | `octoflow-rs compact [--day DATE \| --from DATE [--to DATE]] [--dry-run]` | writes `{S3_KEY_PREFIX}-daily/{YYYY-MM-DD}.parquet` from the packed files on the disk: the events received on that UTC day, sorted by time and then id, each id once, in the columns of the daily file of the services. Without a day, yesterday and the days of the week before it that have no file. A second run writes the same file. With `s3.daily.enable`, the timer `octoflow-rs-compact` runs it at `s3.daily.onCalendar` |
 | `octoflow-rs restore [--from DATE] [--dry-run]` | downloads the packed files of the bucket that the disk does not have, for a host that lost its data directory. Stop `octoflow-rs-ingest` first: the command refuses a directory with log segments. The receiver then goes on after the last sequence of the files |
+| `octoflow-rs import [--from DATE] [--apply] [FILE...]` | puts the history of the daily files of the services in front of the events of the shadow; see [Import the history of the services](#import-the-history-of-the-services) |
 | `octoflow-rs wipe [--id a,b] [--event a,b] [--repo ID] [--org ID] [--user ID] [--pr N] [--issue N] [--from DATE [--to DATE]] [--dry-run]` | removes the selected events from the packed files, from their objects in the bucket and from the daily files of their days. Every selector given must match, and one is required |
 
 What a wipe does and does not do:
@@ -198,19 +199,91 @@ What a wipe does and does not do:
 - The files of the Go services, in `s3.keyPrefix`, are not touched. Run
   `octoflow wipe` for those.
 
+## Import the history of the services
+
+The shadow has the events since its first start. `octoflow-rs import`
+puts the events from before that in front of them, from the daily
+files of the services in the bucket (`{s3.keyPrefix}-daily`), so that
+`since=` and `last=N` go as far back as on the SSE server.
+
+A sequence is the place of an event in time, and the first event of
+the shadow has sequence 1. So the import gives the history the
+sequences from 1, and every event of the shadow moves up by the number
+of events of the history. A client that kept an id of the shadow from
+before the import starts at a wrong place, once: run the import before
+`shadow.serveReads`.
+
+Two steps, with the settings of the units as for the other commands:
+
+1. `octoflow-rs import [--from DATE]` reads the daily files, from 30
+   days before the first event of the shadow or from `DATE`, and writes
+   the files of the history beside the data. The units run meanwhile,
+   and nothing moves. It takes about 10 seconds and 50 MB of memory for
+   a day of nixpkgs. It leaves out the events from the time that the
+   shadow has, and an event that both have. It stops with an error
+   when a day of the archive is missing between two that are there.
+2. `octoflow-rs import --apply`, in the next 24 hours, puts the files
+   in place. It waits until the receiver is stopped: run `systemctl
+   stop octoflow-rs-ingest.service` when it says so. It takes less than
+   a second. systemd holds the deliveries meanwhile and starts the
+   receiver again with the next one, and the receiver waits for the
+   import. The readers see that the files were replaced and start
+   again by themselves; for about a second no reader answers.
+
+What follows by itself:
+
+- The backup sends every file again, under its new name. When it has
+  sent them all, it removes from `shadow.s3KeyPrefix` every packed file
+  that the disk does not have: those have the old sequences. Until
+  then no file leaves the disk. A file that the retention took from
+  the disk before the import is removed from the bucket by this; the
+  daily files are not touched.
+- The next run of the timer `octoflow-rs-compact` writes the daily
+  files of the days of the history again.
+
+What else the import does:
+
+- A packed file of the shadow from a version before the user and link
+  columns is written again with them. After the import, every event is
+  on the user routes and CI events have their pull requests.
+- A file of the history has the age of its events, so it leaves the
+  disk after `shadow.retentionDays` as the other files.
+- Sequences that a start of the receiver left out after a crash stay
+  left out.
+
+When something stops it:
+
+- The first step starts over when it runs again.
+- The second step goes on where it stopped when it runs again. The
+  receiver does not start while `parquet.new` is in the data directory:
+  that is a second step that did not finish.
+- A wipe removes a prepared import, because the prepared files are a
+  copy from before the wipe. Prepare it again.
+
+Limits:
+
+- An event of the archive from the time that the shadow has is not
+  imported, also when the shadow does not have it. The first step says
+  how many there are in the first 10 minutes.
+- The import and the archive compare the ids of the first 10 minutes
+  of the shadow. Two clocks that differ by more than that would give
+  an event twice.
+
+`octoflow-rs import FILE...` reads daily files from the disk, oldest
+first, in place of the bucket.
+
 ## What the shadow does not do yet
 
 - `refused` in `/status` has the deliveries that the shadow refused,
   not those of the receiver in front of GitHub.
 - It has no reader of the public Events API (`octoflow public-ingest`).
 - `restore` gets the files of the shadow back. It does not read the
-  archive of the Go services: the history before the shadow started is
-  not in it.
+  archive of the Go services; `import` does that.
 - Packed files that a version before the user and link columns wrote
   do not have them. Their events are on the repository and organization
   routes, and miss on the user routes and as CI events of a pull
-  request, until the files leave the disk. A new data directory at the
-  switch avoids it.
+  request, until the files leave the disk or an import writes them
+  again.
 - A CI event gets the pull requests of its head commit when it enters
   the index. If its pull request event enters later, which only a
   reader that was behind can see, the link comes with the next start.

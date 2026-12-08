@@ -1,6 +1,7 @@
 mod admin;
 mod archive;
 mod event;
+mod import;
 mod ingest;
 mod metrics;
 mod pack;
@@ -155,6 +156,30 @@ enum Command {
         from: Option<chrono::NaiveDate>,
         #[arg(long)]
         dry_run: bool,
+    },
+    /// Put the history of an archive in front of the events of the data
+    /// directory. Without --apply it prepares the files and changes
+    /// nothing; with --apply it puts them in place
+    Import {
+        #[arg(long, env = "OCTOFLOW_DATA_DIR")]
+        data_dir: PathBuf,
+        #[command(flatten)]
+        bucket: Bucket,
+        /// Where the daily files of the archive are in the bucket
+        #[arg(
+            long,
+            env = "S3_SOURCE_DAILY_PREFIX",
+            default_value = "github-events-daily"
+        )]
+        source_daily_prefix: String,
+        /// The first day of the history; 30 days before the first event
+        /// of the directory when not set
+        #[arg(long, value_parser = date)]
+        from: Option<chrono::NaiveDate>,
+        #[arg(long)]
+        apply: bool,
+        /// Daily files on the disk, oldest first, in place of the bucket
+        files: Vec<PathBuf>,
     },
     /// Remove the selected events from the packed files, from S3 and from
     /// the daily files; every selector given must match
@@ -515,8 +540,11 @@ fn main() -> Result<()> {
             let days: Vec<chrono::NaiveDate> = match (day, from) {
                 (Some(day), _) => vec![day],
                 (None, Some(from)) => from.iter_days().take_while(|d| *d <= last).collect(),
-                // the timer: also the days that it missed
-                (None, None) => runtime.block_on(admin::days_to_compact(&store, &bucket.daily())),
+                // the timer: also the days that it missed or that an
+                // import owes
+                (None, None) => {
+                    runtime.block_on(admin::days_to_compact(&data_dir, &store, &bucket.daily()))?
+                }
             };
             runtime.block_on(admin::compact(
                 &data_dir,
@@ -524,7 +552,34 @@ fn main() -> Result<()> {
                 &bucket.daily(),
                 &days,
                 dry_run,
-            ))
+            ))?;
+            if dry_run {
+                return Ok(());
+            }
+            admin::owed_done(&data_dir, &days)
+        }
+        Command::Import {
+            data_dir,
+            bucket,
+            source_daily_prefix,
+            from,
+            apply,
+            files,
+        } => {
+            if apply {
+                // the bucket is the work of the backup after this
+                import::apply(&data_dir)
+            } else {
+                let store = bucket.bucket.is_some().then(|| bucket.open()).transpose()?;
+                let runtime = runtime()?;
+                let source = store.as_ref().map(|s| {
+                    (
+                        s as &dyn object_store::ObjectStore,
+                        source_daily_prefix.as_str(),
+                    )
+                });
+                runtime.block_on(import::prepare(&data_dir, source, &files, from))
+            }
         }
         Command::Restore {
             data_dir,

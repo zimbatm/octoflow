@@ -634,5 +634,57 @@ pkgs.testers.runNixOSTest {
       )
       assert archive_metric("failures_total") == failures, "the backup failed after the owner of the data directory changed"
       assert machine.succeed(f"{rs} compact --day {today}").count("daily=written") == 1
+
+    with subtest("an import puts a history in front of the events, and the receiver goes on after it"):
+      # an archive of the day before: the events of the daily file, a day
+      # earlier and under other ids
+      machine.succeed(f"{s3get}/github-events-rs-daily/{today}.parquet -o /tmp/day.parquet")
+      machine.succeed(
+        "duckdb -c \"copy (select * replace (id || '-old' as id, (received_at - interval 1 day)::timestamp_ms as received_at) "
+        "from '/tmp/day.parquet') to '/tmp/history.parquet' (format parquet, compression zstd)\""
+      )
+      count = int(machine.succeed("duckdb -noheader -list -c \"select count(*) from '/tmp/history.parquet'\"").strip())
+      assert count > 100, f"the history has {count} events"
+      before = next_sequence()
+      out = machine.succeed(f"{rs} import /tmp/history.parquet")
+      assert f"{count} events are ready" in out, out
+      assert next_sequence() == before, "the first step moved something"
+      # the second step waits until the receiver is stopped
+      machine.succeed(f"({rs} import --apply > /tmp/import.log 2>&1; echo $? > /tmp/import.code) >/dev/null 2>&1 &")
+      machine.wait_until_succeeds("grep -q 'the receiver runs' /tmp/import.log", timeout=30)
+      machine.succeed("systemctl stop octoflow-rs-ingest.service")
+      machine.wait_until_succeeds("test \"$(cat /tmp/import.code)\" = 0 || (cat /tmp/import.log >&2; false)", timeout=60)
+      # systemd starts the receiver with the next delivery, which is stored
+      assert through_nginx("vm-after-import") == "200"
+      machine.wait_for_open_port(9190)
+      # the readers see that the files were replaced, and start again by
+      # themselves: both have the new sequences
+      for port in (8191, 8192):
+        machine.wait_until_succeeds(
+          f"(timeout 3 curl -sN 'http://127.0.0.1:{port}/events?last=200&payload=none' || true) | grep -q '\"id\":\"vm-after-import\"'",
+          timeout=60,
+        )
+      after = next_sequence()
+      assert after == before + count + 1, f"the sequence went from {before} to {after} with {count} events of history"
+      # the history is first: its sequences from 1 with no hole, each event once
+      out = machine.succeed("(timeout 3 curl -sN 'http://127.0.0.1:8191/events?since=2000-01-01T00:00:00Z&payload=none' || true)")
+      ids = [line for line in out.splitlines() if line.startswith("id: ")]
+      assert ids[:count] == [f"id: {n}" for n in range(1, count + 1)], ids[:5]
+      assert out.count("-old\"") == count, f"{out.count('-old')} of {count} events of the history"
+      # the receiver packs into the directory that the import made
+      assert through_nginx("vm-packed-after-import") == "200"
+      machine.wait_until_succeeds("test $(ls /var/lib/octoflow-rs/wal | wc -l) = 1 && test $(stat -c %s /var/lib/octoflow-rs/wal/*) = 8", timeout=30)
+      # every file has a new name: the backup sends them all again and
+      # then removes what the bucket has under an old name
+      machine.wait_until_succeeds("journalctl -u octoflow-rs-archive -o cat | grep -q 'after the import, [0-9]* objects with an old name are removed'", timeout=120)
+      machine.wait_until_succeeds("curl -sf http://127.0.0.1:9192/metrics | grep -q '^octoflow_archive_files_waiting 0'", timeout=90)
+      # a host that lost its disk gets from the bucket exactly the files
+      # that this one has
+      machine.succeed(f"{rs} restore --data-dir /tmp/restored >&2")
+      here = machine.succeed("ls /var/lib/octoflow-rs/parquet")
+      there = machine.succeed("ls /tmp/restored/parquet")
+      assert here == there and len(here.split()) > 3, f"on the disk:\n{here}\nin the bucket:\n{there}"
+      failed = machine.succeed("systemctl list-units 'octoflow-rs-*' --state=failed --no-legend | wc -l").strip()
+      assert failed == "0", "a shadow unit failed after the import"
   '';
 }

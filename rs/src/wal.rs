@@ -249,6 +249,26 @@ fn clean_marker(data: &Path) -> PathBuf {
     state_dir(data).join("clean")
 }
 
+/// As a clean stop leaves it: the next start goes on at the sequence
+/// after the last event.
+pub fn mark_clean(data: &Path) -> Result<()> {
+    fs::create_dir_all(state_dir(data))?;
+    fs::write(clean_marker(data), b"")?;
+    File::open(state_dir(data))?.sync_all()?;
+    Ok(())
+}
+
+/// As a stop that was not clean leaves it: the next start leaves
+/// sequences out.
+pub fn mark_unclean(data: &Path) -> Result<()> {
+    match fs::remove_file(clean_marker(data)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+        _ => {}
+    }
+    File::open(state_dir(data))?.sync_all()?;
+    Ok(())
+}
+
 pub struct Writer {
     data: PathBuf,
     file: File,

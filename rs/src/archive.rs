@@ -4,9 +4,11 @@
 
 use crate::{metrics, wal};
 use anyhow::{Context, Result};
+use futures_util::TryStreamExt;
 use object_store::aws::AmazonS3Builder;
 use object_store::path::Path as Key;
 use object_store::{ObjectStore, ObjectStoreExt};
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -41,6 +43,7 @@ pub fn write_cursor(data: &Path, last: u64) -> Result<()> {
     fs::write(&tmp, last.to_string())?;
     fs::File::open(&tmp)?.sync_all()?;
     fs::rename(&tmp, cursor_path(data))?;
+    fs::File::open(wal::state_dir(data))?.sync_all()?;
     Ok(())
 }
 
@@ -81,17 +84,20 @@ pub fn open(
 }
 
 pub async fn pass(cfg: &Config, store: &dyn ObjectStore) -> Result<()> {
+    // For the whole pass, with the look at the position and at the files
+    // inside: a command changes files and their names, and with an
+    // import the position too. A wipe changes the object first and the
+    // file after it; a file read between the two would put the old
+    // object back.
+    let Some(_no_command) = crate::admin::shared_lock(&cfg.data)? else {
+        return Ok(());
+    };
     let mut cursor = read_cursor(&cfg.data);
     let files = wal::list_parquet(&cfg.data)?;
     for (_, last, path) in &files {
         if *last <= cursor {
             continue;
         }
-        // A wipe changes the object first and the file after it. A file
-        // that is read between the two would put the old object back.
-        let Some(_no_command) = crate::admin::shared_lock(&cfg.data)? else {
-            return Ok(());
-        };
         let key = key_of(path, &cfg.prefix)?;
         let bytes = fs::read(path)?;
         let size = bytes.len();
@@ -105,9 +111,43 @@ pub async fn pass(cfg: &Config, store: &dyn ObjectStore) -> Result<()> {
         cursor = *last;
         eprintln!("archive: {key} ({size} bytes)");
     }
-    // a command reads the files: none goes away under it
-    let no_command = crate::admin::shared_lock(&cfg.data)?;
-    if cfg.retention_days > 0 && no_command.is_some() {
+    // After an import every file has a new name, and each one is in the
+    // bucket now. What the bucket has more is from before the import.
+    // Until that is gone no file leaves the disk: the list of what stays
+    // is the list of the files here.
+    let cleanup = crate::import::cleanup_path(&cfg.data);
+    if cleanup.exists() {
+        let mut current = HashSet::new();
+        for (_, _, path) in &files {
+            current.insert(key_of(path, &cfg.prefix)?);
+        }
+        let objects: Vec<_> = store
+            .list(Some(&Key::from(cfg.prefix.as_str())))
+            .try_collect()
+            .await
+            .context("list the bucket")?;
+        let mut removed = 0;
+        for object in objects {
+            // only what has the name of a packed file: the prefix can
+            // have other things
+            let packed = object
+                .location
+                .filename()
+                .is_some_and(|name| wal::parse_parquet_name(name).is_some());
+            if packed && !current.contains(&object.location) {
+                store
+                    .delete(&object.location)
+                    .await
+                    .with_context(|| format!("remove {}", object.location))?;
+                removed += 1;
+            }
+        }
+        fs::remove_file(&cleanup)?;
+        fs::File::open(wal::state_dir(&cfg.data))?.sync_all()?;
+        eprintln!("archive: after the import, {removed} objects with an old name are removed from the bucket");
+        return Ok(());
+    }
+    if cfg.retention_days > 0 {
         let keep = Duration::from_secs(cfg.retention_days * 86400);
         // oldest first, and stop at the first file that stays, so the
         // files on disk are one range without a hole. The newest file

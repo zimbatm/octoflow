@@ -280,6 +280,16 @@ fn numbers(batch: &RecordBatch) -> Option<&Int64Array> {
     batch.column_by_name("number")?.as_any().downcast_ref()
 }
 
+/// Whether the file has the columns that the routes of a user and of a
+/// pull request read. A file of the first version does not.
+pub fn has_route_columns(path: &Path) -> Result<bool> {
+    let builder = ParquetRecordBatchReaderBuilder::try_new(File::open(path)?)?;
+    let schema = builder.schema();
+    Ok(["number", "ref", "users", "head_sha", "prs"]
+        .iter()
+        .all(|name| schema.field_with_name(name).is_ok()))
+}
+
 /// The delivery id and the time of each row of a packed file, in order.
 pub fn read_ids(path: &Path) -> Result<Vec<(String, i64)>> {
     let builder = ParquetRecordBatchReaderBuilder::try_new(File::open(path)?)?;
