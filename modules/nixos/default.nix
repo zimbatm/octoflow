@@ -9,7 +9,10 @@ let
   cfg = config.services.octoflow;
 
   natsMetrics = lib.splitString ":" (cfg.metricsListen.nats or "");
-  natsExporter = cfg.nats.enable && cfg.metricsListen.nats or "" != "";
+  # the Go services and NATS; not when the Rust system runs by itself
+  withServices = !(cfg.shadow.enable && cfg.shadow.alone);
+  withNats = cfg.nats.enable && withServices;
+  natsExporter = withNats && cfg.metricsListen.nats or "" != "";
 
   common = {
     NATS_URL = cfg.natsUrl;
@@ -53,11 +56,18 @@ let
     UMask = "0077";
   };
 
-  readsFromShadow = cfg.shadow.enable && cfg.shadow.serveReads;
+  readsFromShadow = cfg.shadow.enable && (cfg.shadow.serveReads || cfg.shadow.alone);
+  # a copy of each delivery for the other receiver, while both run
+  withCopy = cfg.shadow.enable && withServices;
   # which receiver answers GitHub, and which one gets the copy
-  shadowFirst = cfg.shadow.enable && cfg.shadow.receiveFirst;
+  shadowFirst = cfg.shadow.enable && (cfg.shadow.receiveFirst || cfg.shadow.alone);
   firstReceiver = if shadowFirst then cfg.shadow.ingestListen else cfg.webhook.listen;
   copyReceiver = if shadowFirst then cfg.webhook.listen else cfg.shadow.ingestListen;
+  shadowDailyPrefix =
+    if cfg.shadow.s3DailyPrefix != null then
+      cfg.shadow.s3DailyPrefix
+    else
+      "${cfg.shadow.s3KeyPrefix}-daily";
   shadowDaily =
     cfg.shadow.enable && cfg.s3.bucket != null && cfg.s3.daily.enable && cfg.shadow.s3KeyPrefix != null;
 
@@ -215,6 +225,17 @@ in
         default = false;
         description = "Whether nginx sends the SSE API of `domain` to the readers of the shadow, and no longer to `sse.listen`. The event ids of the two are not the same numbers: a client that comes back with a `Last-Event-ID` of the other one starts at a wrong place, once.";
       };
+      alone = lib.mkOption {
+        type = lib.types.bool;
+        default = false;
+        description = "Whether the Rust system runs by itself: no Go services, no NATS, and no copy of the deliveries. Its receiver answers GitHub and its readers serve the SSE API, as with `receiveFirst` and `serveReads`. The data of NATS and the objects of the services in the bucket stay where they are.";
+      };
+      s3DailyPrefix = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        defaultText = lib.literalMD "`s3KeyPrefix` with `-daily` appended";
+        description = "First path element of the daily files of the shadow. With `alone` it can be the one of the services, `s3.daily.prefix` or `s3.keyPrefix` with `-daily` appended: the daily files have the same columns, so the one series of files goes on.";
+      };
       receiveFirst = lib.mkOption {
         type = lib.types.bool;
         default = false;
@@ -353,9 +374,12 @@ in
       unit: addr:
       addr != ""
       && {
-        s3 = cfg.s3.bucket != null;
-        public-ingest = cfg.publicIngest.repos != [ ];
-        nats = cfg.nats.enable;
+        webhook = withServices;
+        dispatcher = withServices;
+        sse = withServices;
+        s3 = cfg.s3.bucket != null && withServices;
+        public-ingest = cfg.publicIngest.repos != [ ] && withServices;
+        nats = withNats;
         rs-ingest = cfg.shadow.enable;
         rs-serve = cfg.shadow.enable;
         rs-serve-2 = cfg.shadow.enable && cfg.shadow.secondServeListen != null;
@@ -364,7 +388,7 @@ in
       .${unit} or true
     ) cfg.metricsListen;
 
-    services.nats = lib.mkIf cfg.nats.enable {
+    services.nats = lib.mkIf withNats {
       enable = true;
       jetstream = true;
       settings.host = "127.0.0.1";
@@ -389,243 +413,246 @@ in
     # systemd holds the port of the receiver, so a delivery that arrives
     # while the service restarts waits for it. GitHub does not retry a
     # refused delivery, and a restart of nats restarts the receiver too.
-    systemd.sockets.octoflow-webhook = {
+    systemd.sockets.octoflow-webhook = lib.mkIf withServices {
       description = "octoflow webhook receiver socket";
       wantedBy = [ "sockets.target" ];
       listenStreams = [ cfg.webhook.listen ];
       socketConfig.Backlog = 4096;
     };
 
-    systemd.services = {
-      octoflow-webhook =
-        let
-          unit = mkService {
-            description = "octoflow webhook receiver";
-            service = "webhook";
-            environment.WEBHOOK_LISTEN_ADDR = cfg.webhook.listen;
-            inherit (cfg.webhook) environmentFile;
-          };
-        in
-        unit
-        // {
-          # without the socket the process would bind the port itself, and
-          # the socket unit could not take it any more
-          requires = unit.requires ++ [ "octoflow-webhook.socket" ];
-          after = unit.after ++ [ "octoflow-webhook.socket" ];
-          # NixOS stops a changed unit before the switch and starts it after,
-          # and it stops the socket of a socket-activated unit with it: the
-          # port would be closed for those seconds. A restart after the
-          # switch keeps the socket open.
-          stopIfChanged = false;
-        };
-
-      octoflow-dispatcher = mkService {
-        description = "octoflow event dispatcher";
-        service = "dispatcher";
-      };
-
-      octoflow-sse = mkService {
-        description = "octoflow SSE server";
-        service = "sse";
-        environment = siteEnvironment // {
-          SSE_LISTEN_ADDR = cfg.sse.listen;
-        };
-      };
-    }
-    // lib.optionalAttrs (cfg.s3.bucket != null) {
-      octoflow-s3 = mkService {
-        description = "octoflow S3 parquet writer";
-        service = "s3";
-        environment = s3Environment;
-        inherit (cfg.s3) environmentFile;
-      };
-    }
-    // lib.optionalAttrs (cfg.s3.bucket != null && cfg.s3.daily.enable) {
-      # not from mkService: it reads only the bucket, so it does not wait
-      # for nats, and a run that failed waits for the next timer
-      octoflow-compact = {
-        description = "octoflow daily Parquet file";
-        wants = [ "network-online.target" ];
-        after = [ "network-online.target" ];
-        environment = common // s3Environment;
-        serviceConfig = hardening // {
-          Type = "oneshot";
-          Restart = "no";
-          ExecStart = "${lib.getExe cfg.package} compact";
-          EnvironmentFile = lib.optional (cfg.s3.environmentFile != null) cfg.s3.environmentFile;
-        };
-      };
-    }
-    // lib.optionalAttrs (cfg.publicIngest.repos != [ ]) {
-      octoflow-public-ingest = mkService {
-        description = "octoflow Events API and GH Archive ingest";
-        service = "public-ingest";
-        environment.PUBLIC_REPOS = lib.concatStringsSep "," cfg.publicIngest.repos;
-        inherit (cfg.publicIngest) environmentFile;
-      };
-    }
-    // lib.optionalAttrs cfg.shadow.enable (
-      let
-        port = address: lib.last (lib.splitString ":" address);
-        # a unit may listen on its own addresses and on nothing else
-        listens = addresses: {
-          SocketBindDeny = "any";
-          SocketBindAllow = map (a: "tcp:${port a}") (lib.filter (a: a != "") addresses);
-        };
-        # the receiver and the readers talk to nginx and to the scrape of
-        # the metrics, both on this host; the backup talks to the bucket
-        onlyThisHost = {
-          IPAddressDeny = "any";
-          IPAddressAllow = "localhost";
-        };
-        # the units share one data directory, so one user
-        shadowUnit =
-          description: command: extra:
-          lib.recursiveUpdate {
-            inherit description;
-            wantedBy = [ "multi-user.target" ];
-            environment = cfg.environment // {
-              OCTOFLOW_DATA_DIR = "/var/lib/octoflow-rs";
-            };
-            serviceConfig = hardening // {
-              User = "octoflow-rs";
-              # nginx gives the copy of a delivery 2 seconds. The socket
-              # holds it while the unit starts again, so that must be sooner.
-              RestartSec = 1;
-              StateDirectory = "octoflow-rs";
-              ExecStart = "${lib.getExe cfg.shadow.package} ${command}";
-              # past its memory the kernel stops this unit, and no other
-              # one pays: the services, or the unit that takes deliveries
-              MemoryMax = cfg.shadow.memoryMax.${command};
-              MemorySwapMax = 0;
-              TasksMax = 256;
-              LimitNOFILE = 8192;
-              # beyond the settings of the services
-              PrivateUsers = true;
-              RemoveIPC = true;
-              KeyringMode = "private";
-              DevicePolicy = "closed";
-              NoExecPaths = [ "/" ];
-              ExecPaths = [ "/nix/store" ];
-            };
-          } extra;
-      in
-      {
-        octoflow-rs-ingest = shadowUnit "octoflow shadow receiver" "ingest" {
-          requires = [ "octoflow-rs-ingest.socket" ];
-          # NixOS stops a changed unit that has a socket together with the
-          # socket, and a delivery in that moment is refused. A restart
-          # leaves the socket open, and it holds the deliveries meanwhile.
-          stopIfChanged = false;
-          environment.WEBHOOK_LISTEN_ADDR = cfg.shadow.ingestListen;
-          environment.OCTOFLOW_FIRST_SEQUENCE = toString cfg.shadow.firstSequence;
-          environment.METRICS_LISTEN_ADDR = cfg.metricsListen.rs-ingest or "";
-          serviceConfig =
-            onlyThisHost
-            // listens [ (cfg.metricsListen.rs-ingest or "") ]
-            // {
-              EnvironmentFile = lib.optional (cfg.webhook.environmentFile != null) cfg.webhook.environmentFile;
-            };
-        };
-      }
-      // (
-        let
-          # the readers build the same index from the same files, so a
-          # client that loses one resumes on the other with its last id
-          reader =
-            listen: metrics: extra:
-            shadowUnit "octoflow shadow SSE server" "serve" (
-              lib.recursiveUpdate {
-                after = [ "octoflow-rs-ingest.service" ];
-                environment = siteEnvironment // {
-                  SSE_LISTEN_ADDR = listen;
-                  METRICS_LISTEN_ADDR = metrics;
-                };
-                serviceConfig =
-                  onlyThisHost
-                  // listens [
-                    listen
-                    metrics
-                  ]
-                  // {
-                    # ready is when the index is loaded, not when the process is up
-                    Type = "notify";
-                    # a reader reads the files and writes none
-                    StateDirectory = "octoflow-rs::ro";
-                  };
-              } extra
-            );
-          second = cfg.shadow.secondServeListen != null;
-          # systemd stops every unit of a restart before it starts one, so
-          # a restart of both readers leaves a moment with none. A deploy
-          # restarts only the first reader. Once that one is ready it
-          # starts the second one again, when the unit file of the second
-          # one is not the one that it started with.
-          secondUnit = "/etc/systemd/system/octoflow-rs-serve-2.service";
-          started = "/run/octoflow-rs-serve-2.unit";
-          readlink = "${pkgs.coreutils}/bin/readlink";
-        in
+    systemd.services =
+      lib.optionalAttrs withServices (
         {
-          octoflow-rs-serve = reader cfg.shadow.serveListen (cfg.metricsListen.rs-serve or "") (
-            lib.optionalAttrs second {
-              # a change of the second reader alone must reach it too
-              restartTriggers = [ config.systemd.units."octoflow-rs-serve-2.service".unit ];
-              # "+": as root, outside the sandbox of the unit
-              serviceConfig.ExecStartPost = "+${pkgs.writeShellScript "octoflow-rs-serve-roll" ''
-                if [ "$(cat ${started} 2>/dev/null)" = "$(${readlink} -f ${secondUnit})" ]; then
-                  exit 0
-                fi
-                exec ${config.systemd.package}/bin/systemctl --no-block restart octoflow-rs-serve-2.service
-              ''}";
-            }
-          );
+          octoflow-webhook =
+            let
+              unit = mkService {
+                description = "octoflow webhook receiver";
+                service = "webhook";
+                environment.WEBHOOK_LISTEN_ADDR = cfg.webhook.listen;
+                inherit (cfg.webhook) environmentFile;
+              };
+            in
+            unit
+            // {
+              # without the socket the process would bind the port itself, and
+              # the socket unit could not take it any more
+              requires = unit.requires ++ [ "octoflow-webhook.socket" ];
+              after = unit.after ++ [ "octoflow-webhook.socket" ];
+              # NixOS stops a changed unit before the switch and starts it after,
+              # and it stops the socket of a socket-activated unit with it: the
+              # port would be closed for those seconds. A restart after the
+              # switch keeps the socket open.
+              stopIfChanged = false;
+            };
+
+          octoflow-dispatcher = mkService {
+            description = "octoflow event dispatcher";
+            service = "dispatcher";
+          };
+
+          octoflow-sse = mkService {
+            description = "octoflow SSE server";
+            service = "sse";
+            environment = siteEnvironment // {
+              SSE_LISTEN_ADDR = cfg.sse.listen;
+            };
+          };
         }
-        // lib.optionalAttrs second {
-          octoflow-rs-serve-2 = reader cfg.shadow.secondServeListen (cfg.metricsListen.rs-serve-2 or "") {
-            # a deploy leaves it alone; the first reader starts it again
-            restartIfChanged = false;
-            serviceConfig.ExecStartPost = "+${pkgs.writeShellScript "octoflow-rs-serve-2-started" ''
-              ${readlink} -f ${secondUnit} > ${started}
-            ''}";
+        // lib.optionalAttrs (cfg.s3.bucket != null) {
+          octoflow-s3 = mkService {
+            description = "octoflow S3 parquet writer";
+            service = "s3";
+            environment = s3Environment;
+            inherit (cfg.s3) environmentFile;
+          };
+        }
+        // lib.optionalAttrs (cfg.s3.bucket != null && cfg.s3.daily.enable) {
+          # not from mkService: it reads only the bucket, so it does not wait
+          # for nats, and a run that failed waits for the next timer
+          octoflow-compact = {
+            description = "octoflow daily Parquet file";
+            wants = [ "network-online.target" ];
+            after = [ "network-online.target" ];
+            environment = common // s3Environment;
+            serviceConfig = hardening // {
+              Type = "oneshot";
+              Restart = "no";
+              ExecStart = "${lib.getExe cfg.package} compact";
+              EnvironmentFile = lib.optional (cfg.s3.environmentFile != null) cfg.s3.environmentFile;
+            };
+          };
+        }
+        // lib.optionalAttrs (cfg.publicIngest.repos != [ ]) {
+          octoflow-public-ingest = mkService {
+            description = "octoflow Events API and GH Archive ingest";
+            service = "public-ingest";
+            environment.PUBLIC_REPOS = lib.concatStringsSep "," cfg.publicIngest.repos;
+            inherit (cfg.publicIngest) environmentFile;
           };
         }
       )
-      // lib.optionalAttrs (cfg.s3.bucket != null && cfg.shadow.s3KeyPrefix != null) {
-        octoflow-rs-archive = shadowUnit "octoflow shadow backup to S3" "archive" {
-          wants = [ "network-online.target" ];
-          after = [
-            "network-online.target"
-            "octoflow-rs-ingest.service"
-          ];
-          environment = s3Environment // {
-            S3_KEY_PREFIX = cfg.shadow.s3KeyPrefix;
-            OCTOFLOW_RETENTION_DAYS = toString cfg.shadow.retentionDays;
-            METRICS_LISTEN_ADDR = cfg.metricsListen.rs-archive or "";
+      // lib.optionalAttrs cfg.shadow.enable (
+        let
+          port = address: lib.last (lib.splitString ":" address);
+          # a unit may listen on its own addresses and on nothing else
+          listens = addresses: {
+            SocketBindDeny = "any";
+            SocketBindAllow = map (a: "tcp:${port a}") (lib.filter (a: a != "") addresses);
           };
-          serviceConfig = listens [ (cfg.metricsListen.rs-archive or "") ] // {
-            EnvironmentFile = lib.optional (cfg.s3.environmentFile != null) cfg.s3.environmentFile;
+          # the receiver and the readers talk to nginx and to the scrape of
+          # the metrics, both on this host; the backup talks to the bucket
+          onlyThisHost = {
+            IPAddressDeny = "any";
+            IPAddressAllow = "localhost";
           };
-        };
-      }
-      // lib.optionalAttrs shadowDaily {
-        # the daily file of the shadow, from its packed files on the disk;
-        # a run that failed waits for the next timer
-        octoflow-rs-compact = shadowUnit "octoflow shadow daily Parquet file" "compact" {
-          wantedBy = lib.mkForce [ ];
-          wants = [ "network-online.target" ];
-          after = [ "network-online.target" ];
-          environment = s3Environment // {
-            S3_KEY_PREFIX = cfg.shadow.s3KeyPrefix;
-            S3_DAILY_PREFIX = "${cfg.shadow.s3KeyPrefix}-daily";
+          # the units share one data directory, so one user
+          shadowUnit =
+            description: command: extra:
+            lib.recursiveUpdate {
+              inherit description;
+              wantedBy = [ "multi-user.target" ];
+              environment = cfg.environment // {
+                OCTOFLOW_DATA_DIR = "/var/lib/octoflow-rs";
+              };
+              serviceConfig = hardening // {
+                User = "octoflow-rs";
+                # nginx gives the copy of a delivery 2 seconds. The socket
+                # holds it while the unit starts again, so that must be sooner.
+                RestartSec = 1;
+                StateDirectory = "octoflow-rs";
+                ExecStart = "${lib.getExe cfg.shadow.package} ${command}";
+                # past its memory the kernel stops this unit, and no other
+                # one pays: the services, or the unit that takes deliveries
+                MemoryMax = cfg.shadow.memoryMax.${command};
+                MemorySwapMax = 0;
+                TasksMax = 256;
+                LimitNOFILE = 8192;
+                # beyond the settings of the services
+                PrivateUsers = true;
+                RemoveIPC = true;
+                KeyringMode = "private";
+                DevicePolicy = "closed";
+                NoExecPaths = [ "/" ];
+                ExecPaths = [ "/nix/store" ];
+              };
+            } extra;
+        in
+        {
+          octoflow-rs-ingest = shadowUnit "octoflow shadow receiver" "ingest" {
+            requires = [ "octoflow-rs-ingest.socket" ];
+            # NixOS stops a changed unit that has a socket together with the
+            # socket, and a delivery in that moment is refused. A restart
+            # leaves the socket open, and it holds the deliveries meanwhile.
+            stopIfChanged = false;
+            environment.WEBHOOK_LISTEN_ADDR = cfg.shadow.ingestListen;
+            environment.OCTOFLOW_FIRST_SEQUENCE = toString cfg.shadow.firstSequence;
+            environment.METRICS_LISTEN_ADDR = cfg.metricsListen.rs-ingest or "";
+            serviceConfig =
+              onlyThisHost
+              // listens [ (cfg.metricsListen.rs-ingest or "") ]
+              // {
+                EnvironmentFile = lib.optional (cfg.webhook.environmentFile != null) cfg.webhook.environmentFile;
+              };
           };
-          serviceConfig = listens [ ] // {
-            Type = "oneshot";
-            Restart = "no";
-            EnvironmentFile = lib.optional (cfg.s3.environmentFile != null) cfg.s3.environmentFile;
+        }
+        // (
+          let
+            # the readers build the same index from the same files, so a
+            # client that loses one resumes on the other with its last id
+            reader =
+              listen: metrics: extra:
+              shadowUnit "octoflow shadow SSE server" "serve" (
+                lib.recursiveUpdate {
+                  after = [ "octoflow-rs-ingest.service" ];
+                  environment = siteEnvironment // {
+                    SSE_LISTEN_ADDR = listen;
+                    METRICS_LISTEN_ADDR = metrics;
+                  };
+                  serviceConfig =
+                    onlyThisHost
+                    // listens [
+                      listen
+                      metrics
+                    ]
+                    // {
+                      # ready is when the index is loaded, not when the process is up
+                      Type = "notify";
+                      # a reader reads the files and writes none
+                      StateDirectory = "octoflow-rs::ro";
+                    };
+                } extra
+              );
+            second = cfg.shadow.secondServeListen != null;
+            # systemd stops every unit of a restart before it starts one, so
+            # a restart of both readers leaves a moment with none. A deploy
+            # restarts only the first reader. Once that one is ready it
+            # starts the second one again, when the unit file of the second
+            # one is not the one that it started with.
+            secondUnit = "/etc/systemd/system/octoflow-rs-serve-2.service";
+            started = "/run/octoflow-rs-serve-2.unit";
+            readlink = "${pkgs.coreutils}/bin/readlink";
+          in
+          {
+            octoflow-rs-serve = reader cfg.shadow.serveListen (cfg.metricsListen.rs-serve or "") (
+              lib.optionalAttrs second {
+                # a change of the second reader alone must reach it too
+                restartTriggers = [ config.systemd.units."octoflow-rs-serve-2.service".unit ];
+                # "+": as root, outside the sandbox of the unit
+                serviceConfig.ExecStartPost = "+${pkgs.writeShellScript "octoflow-rs-serve-roll" ''
+                  if [ "$(cat ${started} 2>/dev/null)" = "$(${readlink} -f ${secondUnit})" ]; then
+                    exit 0
+                  fi
+                  exec ${config.systemd.package}/bin/systemctl --no-block restart octoflow-rs-serve-2.service
+                ''}";
+              }
+            );
+          }
+          // lib.optionalAttrs second {
+            octoflow-rs-serve-2 = reader cfg.shadow.secondServeListen (cfg.metricsListen.rs-serve-2 or "") {
+              # a deploy leaves it alone; the first reader starts it again
+              restartIfChanged = false;
+              serviceConfig.ExecStartPost = "+${pkgs.writeShellScript "octoflow-rs-serve-2-started" ''
+                ${readlink} -f ${secondUnit} > ${started}
+              ''}";
+            };
+          }
+        )
+        // lib.optionalAttrs (cfg.s3.bucket != null && cfg.shadow.s3KeyPrefix != null) {
+          octoflow-rs-archive = shadowUnit "octoflow shadow backup to S3" "archive" {
+            wants = [ "network-online.target" ];
+            after = [
+              "network-online.target"
+              "octoflow-rs-ingest.service"
+            ];
+            environment = s3Environment // {
+              S3_KEY_PREFIX = cfg.shadow.s3KeyPrefix;
+              OCTOFLOW_RETENTION_DAYS = toString cfg.shadow.retentionDays;
+              METRICS_LISTEN_ADDR = cfg.metricsListen.rs-archive or "";
+            };
+            serviceConfig = listens [ (cfg.metricsListen.rs-archive or "") ] // {
+              EnvironmentFile = lib.optional (cfg.s3.environmentFile != null) cfg.s3.environmentFile;
+            };
           };
-        };
-      }
-    );
+        }
+        // lib.optionalAttrs shadowDaily {
+          # the daily file of the shadow, from its packed files on the disk;
+          # a run that failed waits for the next timer
+          octoflow-rs-compact = shadowUnit "octoflow shadow daily Parquet file" "compact" {
+            wantedBy = lib.mkForce [ ];
+            wants = [ "network-online.target" ];
+            after = [ "network-online.target" ];
+            environment = s3Environment // {
+              S3_KEY_PREFIX = cfg.shadow.s3KeyPrefix;
+              S3_DAILY_PREFIX = shadowDailyPrefix;
+            };
+            serviceConfig = listens [ ] // {
+              Type = "oneshot";
+              Restart = "no";
+              EnvironmentFile = lib.optional (cfg.s3.environmentFile != null) cfg.s3.environmentFile;
+            };
+          };
+        }
+      );
 
     systemd.sockets.octoflow-rs-ingest = lib.mkIf cfg.shadow.enable {
       description = "octoflow shadow receiver socket";
@@ -643,15 +670,17 @@ in
       };
     };
 
-    systemd.timers.octoflow-compact = lib.mkIf (cfg.s3.bucket != null && cfg.s3.daily.enable) {
-      description = "octoflow daily Parquet file";
-      wantedBy = [ "timers.target" ];
-      timerConfig = {
-        OnCalendar = cfg.s3.daily.onCalendar;
-        # a host that was down at that time compacts when it is back
-        Persistent = true;
-      };
-    };
+    systemd.timers.octoflow-compact =
+      lib.mkIf (cfg.s3.bucket != null && cfg.s3.daily.enable && withServices)
+        {
+          description = "octoflow daily Parquet file";
+          wantedBy = [ "timers.target" ];
+          timerConfig = {
+            OnCalendar = cfg.s3.daily.onCalendar;
+            # a host that was down at that time compacts when it is back
+            Persistent = true;
+          };
+        };
 
     services.nginx = lib.mkIf (cfg.domain != null) {
       # nginx is in front of the receiver, and GitHub does not retry a
@@ -699,7 +728,7 @@ in
             client_max_body_size 25m;
             access_log ${cfg.webhook.accessLog} octoflow_webhook;
           ''
-          + lib.optionalString cfg.shadow.enable ''
+          + lib.optionalString withCopy ''
             mirror /octoflow-shadow;
             mirror_request_body on;
           '';
@@ -709,7 +738,7 @@ in
         # services.
         # It still waits for it before it takes the next request of the
         # connection, so a shadow that hangs must be cut off soon.
-        locations."= /octoflow-shadow" = lib.mkIf cfg.shadow.enable {
+        locations."= /octoflow-shadow" = lib.mkIf withCopy {
           proxyPass = "http://${copyReceiver}/webhook";
           extraConfig = ''
             internal;

@@ -17,17 +17,27 @@ pkgs.testers.runNixOSTest {
       assertions = [
         {
           assertion =
-            builtins.attrNames config.services.octoflow.metricsTargets == [
-              "dispatcher"
-              "nats"
-              "rs-archive"
-              "rs-ingest"
-              "rs-serve"
-              "rs-serve-2"
-              "s3"
-              "sse"
-              "webhook"
-            ];
+            builtins.attrNames config.services.octoflow.metricsTargets == (
+              if config.services.octoflow.shadow.alone then
+                [
+                  "rs-archive"
+                  "rs-ingest"
+                  "rs-serve"
+                  "rs-serve-2"
+                ]
+              else
+                [
+                  "dispatcher"
+                  "nats"
+                  "rs-archive"
+                  "rs-ingest"
+                  "rs-serve"
+                  "rs-serve-2"
+                  "s3"
+                  "sse"
+                  "webhook"
+                ]
+            );
           message = "metricsTargets must list the units that run";
         }
       ];
@@ -73,6 +83,12 @@ pkgs.testers.runNixOSTest {
       specialisation.first.configuration.services.octoflow.shadow = {
         serveReads = true;
         receiveFirst = true;
+      };
+      # and the Rust system by itself, with the daily files where those of
+      # the services are
+      specialisation.alone.configuration.services.octoflow.shadow = {
+        alone = true;
+        s3DailyPrefix = "github-events-daily";
       };
       specialisation.readsRolled.configuration.services.octoflow = {
         site.title = lib.mkForce "Octoflow reads";
@@ -755,5 +771,35 @@ pkgs.testers.runNixOSTest {
       machine.wait_until_succeeds(shadow_has("vm-first-again"), timeout=30)
       failed = machine.succeed("systemctl list-units 'octoflow-rs-*' --state=failed --no-legend | wc -l").strip()
       assert failed == "0", "a shadow unit failed"
+
+    with subtest("the Rust system runs by itself: no Go services, no NATS, no copy"):
+      copies = "journalctl -u nginx --no-pager | grep -c 'subrequest: \"/octoflow-shadow\"' || true"
+      copies_before = machine.succeed(copies)
+      machine.succeed(f"{parent}/specialisation/alone/bin/switch-to-configuration test >&2")
+      for unit in ["octoflow-webhook.socket", "octoflow-webhook", "octoflow-dispatcher", "octoflow-sse", "octoflow-s3", "nats", "octoflow-compact.timer"]:
+        machine.fail(f"systemctl is-active {unit}")
+      machine.wait_for_open_port(8191)
+      # GitHub gets its answer from the receiver of the shadow, and the
+      # public reads the event; nginx makes no copy for a receiver that is gone
+      assert through_nginx("vm-alone") == "200"
+      machine.wait_until_succeeds(shadow_has("vm-alone"), timeout=30)
+      machine.wait_until_succeeds(
+        "(timeout 3 curl -sN -H 'Host: octoflow.test' 'http://127.0.0.1/events?last=5&payload=none' || true) | grep -q '\"id\":\"vm-alone\"'",
+        timeout=30,
+      )
+      assert machine.succeed(copies) == copies_before, "nginx still made a copy of the delivery"
+      # the backup goes on, and the daily file goes where those of the services were
+      machine.wait_until_succeeds("test $(ls /var/lib/octoflow-rs/wal | wc -l) = 1 && test $(stat -c %s /var/lib/octoflow-rs/wal/*) = 8", timeout=30)
+      machine.wait_until_succeeds("curl -sf http://127.0.0.1:9192/metrics | grep >/dev/null '^octoflow_archive_files_waiting 0'", timeout=120)
+      machine.succeed("systemctl is-active octoflow-rs-compact.timer")
+      env = machine.succeed("systemctl show octoflow-rs-compact -p Environment --value")
+      assert "S3_DAILY_PREFIX=github-events-daily" in env.split(), env
+      out = machine.succeed(f"S3_DAILY_PREFIX=github-events-daily {rs} compact --day {today}")
+      assert "daily=written" in out and "key=github-events-daily/" in out, out
+      machine.succeed(f"{s3get}/github-events-daily/{today}.parquet -o /tmp/alone-daily.parquet")
+      rows = machine.succeed("duckdb -noheader -list -c \"select count(*) filter (where id = 'vm-alone') from '/tmp/alone-daily.parquet'\"").strip()
+      assert rows == "1", f"the daily file has the delivery {rows} times"
+      failed = machine.succeed("systemctl list-units --state=failed --no-legend | wc -l").strip()
+      assert failed == "0", machine.succeed("systemctl list-units --state=failed --no-legend")
   '';
 }
