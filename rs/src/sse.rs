@@ -207,15 +207,24 @@ async fn stream(
         // the scan of the index is work for a blocking thread
         let (scan, f) = (store.clone(), filter.clone());
         let found = tokio::task::spawn_blocking(move || match start {
-            Start::After(id) => (id, None),
-            Start::Since(ts) => (scan.start_since(ts), Some(ts)),
-            Start::Last(n) => (scan.start_last(&f, n), None),
+            // an id that is no place in the history: the live end
+            Start::After(id) => match scan.start_after(id) {
+                Ok(after) => (after, None, false),
+                Err(live) => (live, None, true),
+            },
+            Start::Since(ts) => (scan.start_since(ts), Some(ts), false),
+            Start::Last(n) => (scan.start_last(&f, n), None, false),
         })
         .await;
-        let Ok((mut cursor, not_before)) = found else {
+        let Ok((mut cursor, not_before, reset)) = found else {
             return;
         };
-        let hello = serde_json::json!({"status": "connected", "stream_id": name, "after": cursor});
+        let mut hello =
+            serde_json::json!({"status": "connected", "stream_id": name, "after": cursor});
+        if reset {
+            // the client knows that it did not go on where it was
+            hello["reset"] = true.into();
+        }
         let first = Frame::default()
             .retry(Duration::from_secs(5))
             .event("connected")

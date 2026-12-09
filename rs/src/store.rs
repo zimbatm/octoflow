@@ -774,6 +774,41 @@ impl Store {
         0
     }
 
+    /// Where a client goes on that has seen the event `id`: after it,
+    /// `Ok`. `Err` with the last sequence of the index when `id` is none
+    /// that this data directory gave: the stream begins at the live end.
+    /// To go on from the first event would send all that is stored, and
+    /// the ids of another server are far below the first sequence here.
+    ///
+    /// The directory gave an id when it is not below the sequence in
+    /// front of the lowest one that it ever gave, which the receiver
+    /// records and an import lowers, and not far after the last event.
+    /// Events that left the disk since do not change that: the stream
+    /// goes on with the first event that is still there.
+    ///
+    /// An id a little after the last event is from another reader of
+    /// the same files, when this one is some records behind. The stream
+    /// waits for the events after it. "A little" is less than the
+    /// sequences that a start leaves out after a crash, so an id from
+    /// before a crash is in that range too, and the stream goes on with
+    /// the first event after the crash.
+    pub fn start_after(&self, id: u64) -> Result<u64, u64> {
+        // one look at the index for the answer and for the live end
+        let (first, head) = {
+            let inner = self.inner.read().unwrap();
+            (inner.entries.first().map(|e| e.seq), inner.head())
+        };
+        // a directory from before the record: the first event that is there
+        let Some(lowest) = wal::read_lowest(&self.data).ok().or(first) else {
+            return Err(head);
+        };
+        if id.saturating_add(1) >= lowest && id.saturating_sub(head) < wal::UNCLEAN_JUMP {
+            Ok(id)
+        } else {
+            Err(head)
+        }
+    }
+
     pub fn start_since(&self, ts: i64) -> u64 {
         let inner = self.inner.read().unwrap();
         let i = inner.entries.partition_point(|e| e.ts < ts);
@@ -1021,6 +1056,63 @@ mod tests {
         let (events, stopped) = store.fetch_some(&seqs, false, 0).unwrap();
         assert_eq!((events.len(), stopped), (60, None));
         assert!(events.iter().all(|e| e.0.payload.is_empty()));
+    }
+
+    #[test]
+    fn a_client_goes_on_only_from_an_id_that_this_directory_gave() {
+        let dir = tempfile::tempdir().unwrap();
+        // as a directory with room below its first event
+        let mut w = Writer::open_from(dir.path(), 1000).unwrap();
+        for n in 0..10 {
+            w.append(sample(n)).unwrap();
+        }
+        let store = Store::open(dir.path(), Vec::new()).unwrap();
+        wait_for(&store, 1009);
+        // the event in front of the first one, and any event that is there
+        assert_eq!(store.start_after(999), Ok(999));
+        assert_eq!(store.start_after(1004), Ok(1004));
+        assert_eq!(store.start_after(1009), Ok(1009));
+        // the id of another server: the live end, not all that is stored
+        assert_eq!(store.start_after(0), Err(1009));
+        assert_eq!(store.start_after(998), Err(1009));
+        // a little after the last event: a reader that is behind another
+        let jump = wal::UNCLEAN_JUMP;
+        assert_eq!(store.start_after(1010), Ok(1010));
+        assert_eq!(store.start_after(1009 + jump - 1), Ok(1009 + jump - 1));
+        // an id that this directory never gave
+        assert_eq!(store.start_after(1009 + jump), Err(1009));
+        assert_eq!(store.start_after(u64::MAX), Err(1009));
+
+        // The first files left the disk: the index begins later, and an
+        // id from before that still goes on, with what is there.
+        let segment = rotated(&mut w);
+        pack::pack_segment(dir.path(), &segment).unwrap();
+        for n in 10..14 {
+            w.append(sample(n)).unwrap();
+        }
+        let segment = rotated(&mut w);
+        pack::pack_segment(dir.path(), &segment).unwrap();
+        let first = wal::list_parquet(dir.path()).unwrap().remove(0);
+        std::fs::remove_file(first.2).unwrap();
+        let later = Store::open(dir.path(), Vec::new()).unwrap();
+        assert_eq!(later.start_after(1003), Ok(1003));
+        assert_eq!(later.fetch(&[1009, 1010], false).unwrap().len(), 1);
+        assert_eq!(later.start_after(998), Err(1013));
+        // an import put a history below: its ids are places now
+        wal::write_lowest(dir.path(), 900).unwrap();
+        assert_eq!(later.start_after(950), Ok(950));
+        assert_eq!(later.start_after(898), Err(1013));
+
+        // a reader that has nothing yet waits for an id of the directory
+        let young = tempfile::tempdir().unwrap();
+        drop(Writer::open_from(young.path(), 5000).unwrap());
+        let store = Store::open(young.path(), Vec::new()).unwrap();
+        assert_eq!(store.start_after(5003), Ok(5003));
+        assert_eq!(store.start_after(7), Err(0));
+        // a directory with no record and no event
+        let empty = tempfile::tempdir().unwrap();
+        let store = Store::open(empty.path(), Vec::new()).unwrap();
+        assert_eq!(store.start_after(5), Err(0));
     }
     #[test]
     fn a_segment_that_is_packed_before_it_is_followed_is_not_lost() {
