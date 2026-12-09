@@ -56,10 +56,18 @@ the two readers and no longer to the SSE server of the services. A
 reader that starts again refuses the connection, and nginx asks the
 other one.
 
-The event ids of the shadow are not the ids of the services. A client
-that comes back with a `Last-Event-ID` from before the switch starts at
-a wrong place, once. `shadow.serveReads = false` goes back, with the
-same effect.
+The event ids of the shadow are not the ids of the services. A browser
+comes back by itself with the last id that it saw. A reader of the
+shadow goes on from an id only when its data directory gave it: not
+below the lowest sequence that the directory ever had, and not far
+after its last event. For any other id,
+as that of the services at the switch, the stream begins at the live
+end, and its `connected` frame has `"reset": true`. The client misses
+the events between its last one and the switch, once. It does not get
+the whole history.
+
+`shadow.serveReads = false` goes back. The SSE server of the services
+then gets ids of the shadow, which are above all of its own.
 
 ## Compare
 

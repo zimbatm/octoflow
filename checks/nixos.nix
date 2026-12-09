@@ -541,6 +541,30 @@ pkgs.testers.runNixOSTest {
       machine.succeed("systemctl stop octoflow-sse")
       out = machine.succeed("(timeout 3 curl -sN -H 'Host: octoflow.test' 'http://127.0.0.1/events?last=5&payload=none' || true)")
       assert out.count("\nid: ") == 5, out
+      # A browser that was on the Go server comes back with an id of that
+      # server, far below the first sequence of the shadow, or with one
+      # that the shadow never gave. It gets the live end, not all that
+      # is stored.
+      for foreign in ("7", "999998", "99999999999"):
+        machine.succeed(
+          f"rm -f /tmp/foreign; (timeout 6 curl -sN -H 'Host: octoflow.test' -H 'Last-Event-ID: {foreign}' "
+          "'http://127.0.0.1/events?payload=none' > /tmp/foreign 2>/dev/null || true) >/dev/null 2>&1 &"
+        )
+        machine.wait_until_succeeds("grep -q '\"reset\":true' /tmp/foreign", timeout=10)
+        assert through_nginx(f"vm-foreign-{foreign}") == "200"
+        machine.wait_until_succeeds(f"grep -q '\"id\":\"vm-foreign-{foreign}\"' /tmp/foreign", timeout=10)
+        machine.succeed("sleep 6")
+        got = machine.succeed("grep -c '^id: ' /tmp/foreign").strip()
+        assert got == "1", f"Last-Event-ID {foreign}: {got} events, and 1 came after it connected"
+      # an id that is a place in the history goes on from there
+      last = int(machine.succeed("curl -sf http://127.0.0.1:8191/stats | jq .last_sequence").strip())
+      out = machine.succeed(f"(timeout 3 curl -sN -H 'Host: octoflow.test' -H 'Last-Event-ID: {last - 3}' 'http://127.0.0.1/events?payload=none' || true)")
+      assert '"reset"' not in out and out.count("\nid: ") == 3, out
+      # An id a little after the last event is from the other reader, when
+      # this one is some records behind: the stream waits for what comes
+      # after it, and sends nothing a second time.
+      out = machine.succeed(f"(timeout 3 curl -sN -H 'Host: octoflow.test' -H 'Last-Event-ID: {last + 5}' 'http://127.0.0.1/events?payload=none' || true)")
+      assert '"reset"' not in out and f'"after":{last + 5}' in out and out.count("\nid: ") == 0, out
       # A client with a stream through nginx, as a browser: when the stream
       # ends, it comes back with the last id that it has. It writes the id
       # of each whole frame.
