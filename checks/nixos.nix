@@ -68,6 +68,12 @@ pkgs.testers.runNixOSTest {
       # nginx sends the reads to the shadow: once with nothing else
       # changed, and once with other settings for the readers
       specialisation.reads.configuration.services.octoflow.shadow.serveReads = true;
+      # and the receiver of the shadow answers GitHub; the one of the
+      # services gets the copy
+      specialisation.first.configuration.services.octoflow.shadow = {
+        serveReads = true;
+        receiveFirst = true;
+      };
       specialisation.readsRolled.configuration.services.octoflow = {
         site.title = lib.mkForce "Octoflow reads";
         shadow.serveReads = true;
@@ -707,5 +713,47 @@ pkgs.testers.runNixOSTest {
       assert "nothing changed" in out, out
       failed = machine.succeed("systemctl list-units 'octoflow-rs-*' --state=failed --no-legend | wc -l").strip()
       assert failed == "0", "a shadow unit failed after the import"
+
+    with subtest("the receiver of the shadow answers GitHub, and the services get the copy"):
+      go_has = lambda delivery: "(timeout 3 curl -sN 'http://127.0.0.1:8181/events/pr/111/7?last=20' || true) | grep -q '\"id\":\"" + delivery + "\"'"
+      refused_before = machine.succeed("journalctl -u nginx --no-pager | grep -c 'subrequest: \"/octoflow-shadow\"' || true")
+      machine.succeed(f"{parent}/specialisation/first/bin/switch-to-configuration test >&2")
+      machine.wait_for_open_port(8191)
+      # both receivers store a delivery
+      assert through_nginx("vm-first") == "200"
+      machine.wait_until_succeeds(shadow_has("vm-first"), timeout=30)
+      machine.wait_until_succeeds(go_has("vm-first"), timeout=30)
+      assert machine.succeed("journalctl -u nginx --no-pager | grep -c 'subrequest: \"/octoflow-shadow\"' || true") == refused_before
+      # The receiver of the shadow starts again under deliveries: its
+      # socket holds them, and GitHub gets no refusal.
+      machine.succeed(
+        "rm -f /tmp/first.codes; (for i in $(seq 1 40); do "
+        "curl -s -o /dev/null -w '%{http_code}\\n' -X POST http://127.0.0.1/webhook -H 'Host: octoflow.test' "
+        "-H 'Content-Type: application/json' -H 'X-GitHub-Event: pull_request' "
+        f"-H \"X-GitHub-Delivery: vm-first-$i\" -H 'X-Hub-Signature-256: sha256={sig}' "
+        "--data-binary @/tmp/payload.json >> /tmp/first.codes; sleep 0.1; done; touch /tmp/first-done) >/dev/null 2>&1 &"
+      )
+      machine.succeed("sleep 1; systemctl restart octoflow-rs-ingest.service")
+      machine.wait_until_succeeds("test -e /tmp/first-done", timeout=60)
+      codes = machine.succeed("sort /tmp/first.codes | uniq -c").split()
+      assert codes == ["40", "200"], f"answers to GitHub while the receiver started again: {codes}"
+      machine.wait_until_succeeds(
+        "test $((timeout 3 curl -sN 'http://127.0.0.1:8191/events?last=200&payload=none' || true) | grep -c '\"id\":\"vm-first-') = 40",
+        timeout=30,
+      )
+      # the receiver of the services is down: GitHub sees nothing of it
+      machine.succeed("systemctl stop octoflow-webhook")
+      assert through_nginx("vm-services-down") == "200"
+      machine.wait_until_succeeds(shadow_has("vm-services-down"), timeout=30)
+      machine.succeed("systemctl start octoflow-webhook")
+      machine.wait_for_open_port(8180)
+      # the receiver of the shadow is down, with its socket: GitHub gets the error
+      machine.succeed("systemctl stop octoflow-rs-ingest.socket octoflow-rs-ingest.service")
+      assert through_nginx("vm-shadow-first-down") == "502"
+      machine.succeed("systemctl start octoflow-rs-ingest.socket octoflow-rs-ingest.service")
+      assert through_nginx("vm-first-again") == "200"
+      machine.wait_until_succeeds(shadow_has("vm-first-again"), timeout=30)
+      failed = machine.succeed("systemctl list-units 'octoflow-rs-*' --state=failed --no-legend | wc -l").strip()
+      assert failed == "0", "a shadow unit failed"
   '';
 }
