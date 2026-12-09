@@ -61,6 +61,7 @@ The [documentation index](docs/README.md) follows Diátaxis:
   [subjects and the stream](docs/reference/subjects.md),
   [event format](docs/reference/event-format.md),
   [SSE API](docs/reference/sse-api.md),
+  [Atom feeds](docs/reference/feeds.md),
   [metrics](docs/reference/metrics.md),
   [NixOS module](docs/reference/nixos-module.md),
   [GitHub event types](docs/reference/github-event-types.md)

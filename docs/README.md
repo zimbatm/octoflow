@@ -30,6 +30,7 @@ pages, each with one job.
 - [Subjects and the stream](reference/subjects.md)
 - [Event format](reference/event-format.md): the JSON message, the Parquet row, the batch and the daily file
 - [SSE API](reference/sse-api.md) and its [OpenAPI description](reference/sse-openapi.yaml)
+- [Atom feeds](reference/feeds.md): each route for a feed reader
 - [Metrics](reference/metrics.md)
 - [NixOS module](reference/nixos-module.md)
 - [GitHub event types](reference/github-event-types.md)

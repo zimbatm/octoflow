@@ -338,6 +338,18 @@ Limits:
 `octoflow-rs import FILE...` reads daily files from the disk, oldest
 first, in place of the bucket.
 
+## Atom feeds
+
+The readers give each route as an Atom feed under `/feed`, and the list
+of the feeds of the site as `/feeds.opml`: see the
+[feeds reference](../reference/feeds.md). The Go SSE server has neither.
+nginx sends `/feed` where it sends the streams, so the feeds answer once
+`shadow.serveReads` is set, and it keeps each feed for a minute.
+
+Every answer of a reader is for every origin, and a reader answers the
+`OPTIONS` request that a browser sends before a request with
+`Last-Event-ID` or `If-None-Match`.
+
 ## What the shadow does not do yet
 
 - `refused` in `/status` has the deliveries that the shadow refused,

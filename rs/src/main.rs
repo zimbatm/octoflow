@@ -1,6 +1,7 @@
 mod admin;
 mod archive;
 mod event;
+mod feed;
 mod import;
 mod ingest;
 mod metrics;

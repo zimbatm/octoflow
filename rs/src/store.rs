@@ -51,6 +51,10 @@ impl Interner {
 pub enum Thread {
     Pr,
     Issue,
+    /// Only a key of the index, and no route: the events of a pull
+    /// request that are of the pull request itself, without the CI events
+    /// of its commits. While it has one, the number is a pull request.
+    PrOwn,
 }
 
 /// What a route and its `type` parameter select. Empty `types` is all.
@@ -61,6 +65,8 @@ pub struct Filter {
     pub user: Option<u64>,
     pub thread: Option<(Thread, u32)>,
     pub types: Vec<String>,
+    /// event types that are left out
+    pub not_types: Vec<String>,
     /// branch names or full refs; empty is all
     pub refs: Vec<String>,
 }
@@ -69,6 +75,7 @@ struct Resolved {
     org: Option<u64>,
     repo: Option<u64>,
     types: Option<Vec<u16>>,
+    not_types: Vec<u16>,
     refs: Option<Vec<u32>>,
 }
 
@@ -77,6 +84,7 @@ impl Resolved {
         self.org.is_none_or(|v| v == e.org)
             && self.repo.is_none_or(|v| v == e.repo)
             && self.types.as_ref().is_none_or(|t| t.contains(&e.typ))
+            && !self.not_types.contains(&e.typ)
             && self.refs.as_ref().is_none_or(|r| r.contains(&e.git_ref))
     }
 }
@@ -109,6 +117,18 @@ struct Inner {
     refs: HashMap<String, u32>,
     orgs: HashMap<String, u64>,
     repos: HashMap<String, u64>,
+    /// every organization and repository that an event had, also those
+    /// whose events left the index: a route of one that is not here has
+    /// no event, and no scan of the index is needed to know it
+    org_ids: HashSet<u64>,
+    repo_ids: HashSet<u64>,
+    /// counts the times that events left the index or entered it below
+    /// its end: a wipe, the retention, an import. What was read from the
+    /// index before is then not what it gives now.
+    generation: u64,
+    /// when the directory of the packed files last changed, as the last
+    /// look at its files saw it
+    listed: Option<std::time::SystemTime>,
     users: HashMap<String, u64>,
     parquet: Vec<(u64, u64, PathBuf)>,
     segments: Vec<Segment>,
@@ -138,6 +158,8 @@ impl Inner {
             f.repository_id.parse().unwrap_or(0),
             f.sender_id.parse().unwrap_or(0),
         );
+        self.org_ids.insert(org);
+        self.repo_ids.insert(repo);
         if org != 0 && !f.organization.is_empty() {
             self.orgs.insert(f.organization.to_lowercase(), org);
         }
@@ -172,6 +194,10 @@ impl Inner {
         let mut prs = Vec::new();
         if is_pr_type(event) && number > 0 {
             prs.push(number);
+            self.threads
+                .entry((Thread::PrOwn, repo, number))
+                .or_default()
+                .push(seq);
             if !f.head_sha.is_empty() {
                 // with the first and the last event that says so, to take
                 // the link away when those events leave the index
@@ -288,6 +314,11 @@ impl Inner {
             org: f.org,
             repo: f.repo,
             refs: self.resolve_refs(&f.refs),
+            not_types: f
+                .not_types
+                .iter()
+                .filter_map(|n| self.types.ids.get(n).copied())
+                .collect(),
             types: if f.types.is_empty() {
                 None
             } else {
@@ -322,11 +353,22 @@ type Link = (u32, u64, u64);
 
 type Rows = Vec<(Event, Fields)>;
 
-type Stamp = Option<(u64, Option<std::time::SystemTime>)>;
+/// The size, the time and the inode of a file: a file that a wipe wrote
+/// again is another inode, also with the same size in the same moment.
+type Stamp = Option<(u64, Option<std::time::SystemTime>, u64)>;
+
+/// When a file last entered or left the directory of the packed files.
+fn listed(data: &Path) -> Option<std::time::SystemTime> {
+    std::fs::metadata(wal::parquet_dir(data))
+        .ok()?
+        .modified()
+        .ok()
+}
 
 fn stamp(path: &Path) -> Stamp {
+    use std::os::unix::fs::MetadataExt;
     let meta = std::fs::metadata(path).ok()?;
-    Some((meta.len(), meta.modified().ok()))
+    Some((meta.len(), meta.modified().ok(), meta.ino()))
 }
 
 /// Tells when the writer or the packer changed a file, so the reader
@@ -463,6 +505,7 @@ impl Store {
                 .entries
                 .retain(|e| !gone.iter().any(|g| g.0 <= e.seq && e.seq <= g.1));
             inner.drop_from_lists(&gone);
+            inner.generation += 1;
             for (first, last, path, read_at, rows) in again {
                 for (i, row) in rows.iter().enumerate() {
                     if !row.event.is_empty() {
@@ -495,6 +538,9 @@ impl Store {
             };
             // a file whose events are not in the index: at the start, or a
             // segment that was packed and removed before it was followed
+            // before the read: a file that is written again in between is
+            // then read again at the next look
+            let read_at = stamp(&path);
             let rows = if indexed {
                 Vec::new()
             } else {
@@ -509,6 +555,13 @@ impl Store {
             };
             let mut inner = self.inner.write().unwrap();
             let in_order = first > inner.head();
+            if rows.is_empty() {
+                // The file is taken as what the index has of its segment,
+                // without a read. A wipe can have written it again before
+                // this first look at it: then it has less than the index.
+                // What was read from the index before is not sure now.
+                inner.generation += 1;
+            }
             for (i, row) in rows.iter().enumerate() {
                 // a wiped row keeps its place in the file and is no event
                 if row.event.is_empty() {
@@ -518,12 +571,13 @@ impl Store {
                 added = true;
             }
             if !rows.is_empty() && !in_order {
+                inner.generation += 1;
                 inner.entries.sort_by_key(|e| e.seq);
                 inner.sort_lists();
                 inner.entries.dedup_by_key(|e| e.seq);
             }
             let at = inner.parquet.partition_point(|p| p.0 < first);
-            inner.stamps.insert(first, stamp(&path));
+            inner.stamps.insert(first, read_at);
             inner.parquet.insert(at, (first, last, path));
             inner.segments.retain(|s| s.first != first);
         }
@@ -591,11 +645,14 @@ impl Store {
                 // the segments before the files: a segment that is packed
                 // and removed after this listing is in the files below
                 let segments = wal::list_segments(&self.data).unwrap_or_default();
+                // before the listing: a change after it is seen as one
+                let seen = listed(&self.data);
                 match wal::list_parquet(&self.data) {
                     Ok(files) => {
                         if self.load_parquet(files) {
                             let _ = self.tx.send(Msg::Resync);
                         }
+                        self.inner.write().unwrap().listed = seen;
                     }
                     Err(e) => eprintln!("store: packed files: {e:#}"),
                 }
@@ -681,6 +738,30 @@ impl Store {
         self.inner.read().unwrap().head()
     }
 
+    /// Whether the index has what the packed files have: no file entered
+    /// or left their directory since the reader last looked at them. A
+    /// wipe writes a file again, and the reader sees it a moment later.
+    pub fn settled(&self) -> bool {
+        listed(&self.data) == self.inner.read().unwrap().listed
+    }
+
+    /// See `Inner::generation`.
+    pub fn generation(&self) -> u64 {
+        self.inner.read().unwrap().generation
+    }
+
+    /// Whether the feed of a pull request takes the comments on its
+    /// number: the index has an event of the pull request itself. The
+    /// first such event changes what a selection in the feed has, and
+    /// can be no part of the selection.
+    pub fn is_pull_request(&self, f: &Filter) -> bool {
+        let Some((Thread::Pr, number)) = f.thread else {
+            return false;
+        };
+        let own = (Thread::PrOwn, f.repo.unwrap_or(0), number);
+        self.inner.read().unwrap().threads.contains_key(&own)
+    }
+
     pub fn stats(&self) -> Stats {
         let inner = self.inner.read().unwrap();
         Stats {
@@ -703,6 +784,7 @@ impl Store {
         let of_thread = f.thread.is_none_or(|(thread, n)| match thread {
             Thread::Pr => live.prs.contains(&n),
             Thread::Issue => is_issue_type(kind) && live.fields.number == n as u64,
+            Thread::PrOwn => false,
         });
         of_user && of_thread && self.inner.read().unwrap().resolve(f).matches(&live.entry)
     }
@@ -739,6 +821,121 @@ impl Store {
             }
         }
         (out, inner.head().max(after))
+    }
+
+    /// Up to `limit` matching sequences below `before`, the newest first.
+    /// `None` when `stop` said to stop before the answer was known.
+    ///
+    /// For a pull request, with the comments on it. GitHub sends those as
+    /// comments on the issue of the same number, and an issue and a pull
+    /// request of one repository never have the same number. They are of
+    /// the pull request while the index has an event of the pull request
+    /// itself: without one, the number can be that of an issue.
+    pub fn prev_matches(
+        &self,
+        f: &Filter,
+        before: u64,
+        limit: usize,
+        stop: &dyn Fn() -> bool,
+    ) -> Option<Vec<u64>> {
+        // A selection that few events have goes through the whole index,
+        // or through the whole list of a user. It does so in parts, and
+        // the lock is free between them: the writer of new events, which
+        // the streams wait for, gets its turn.
+        const PART: usize = 1 << 16;
+        let mut out = Vec::new();
+        let mut bound = before;
+        loop {
+            let inner = self.inner.read().unwrap();
+            let r = inner.resolve(f);
+            // what no event has: the answer without a look at each entry. A
+            // request for it is cheap to make and must be cheap to answer.
+            let none = limit == 0
+                || r.types.as_ref().is_some_and(Vec::is_empty)
+                || r.refs.as_ref().is_some_and(Vec::is_empty)
+                || f.org.is_some_and(|org| !inner.org_ids.contains(&org))
+                || f.repo.is_some_and(|repo| !inner.repo_ids.contains(&repo));
+            if none {
+                return Some(out);
+            }
+            let Some(list) = inner.list(f) else {
+                let end = inner.entries.partition_point(|e| e.seq < bound);
+                let start = end.saturating_sub(PART);
+                for e in inner.entries[start..end].iter().rev() {
+                    if r.matches(e) {
+                        out.push(e.seq);
+                        if out.len() == limit {
+                            return Some(out);
+                        }
+                    }
+                }
+                if start == 0 {
+                    return Some(out);
+                }
+                bound = inner.entries[start].seq;
+                drop(inner);
+                if stop() {
+                    return None;
+                }
+                continue;
+            };
+            // the list of a user or of a thread: the events of one of them
+            let below = |list: &[u64]| list.partition_point(|seq| *seq < bound);
+            let type_id = |name: &str| inner.types.ids.get(name).copied();
+            let comment = type_id("issue_comment");
+            let comments: &[u64] = match f.thread {
+                Some((Thread::Pr, number)) if f.user.is_none() => inner
+                    .threads
+                    .get(&(Thread::Issue, f.repo.unwrap_or(0), number))
+                    .map_or(&[], Vec::as_slice),
+                _ => &[],
+            };
+            // The list of a pull request also has the CI events of its
+            // commits: those do not say that the number is a pull request.
+            let is_pr = f.thread.is_some_and(|(_, number)| {
+                let own = (Thread::PrOwn, f.repo.unwrap_or(0), number);
+                inner.threads.contains_key(&own)
+            });
+            let comments = if is_pr { comments } else { &[] };
+            // the two lists rise: the newest of both is at one of the ends
+            let mut events = list[..below(list)].iter().rev().peekable();
+            let mut talk = comments[..below(comments)].iter().rev().peekable();
+            let mut looked = 0;
+            loop {
+                let (seq, of_issue) = match (events.peek(), talk.peek()) {
+                    (Some(e), Some(t)) if e == t => {
+                        talk.next();
+                        (events.next(), false)
+                    }
+                    (Some(e), Some(t)) if e < t => (talk.next(), true),
+                    (Some(_), _) => (events.next(), false),
+                    (None, _) => (talk.next(), true),
+                };
+                let Some(seq) = seq else {
+                    return Some(out);
+                };
+                let wanted = inner
+                    .entry(*seq)
+                    // of the list of the issue only a comment
+                    .filter(|e| !of_issue || Some(e.typ) == comment)
+                    .is_some_and(|e| r.matches(e));
+                if wanted {
+                    out.push(*seq);
+                    if out.len() == limit {
+                        return Some(out);
+                    }
+                }
+                looked += 1;
+                if looked == PART {
+                    bound = *seq;
+                    break;
+                }
+            }
+            drop(inner);
+            if stop() {
+                return None;
+            }
+        }
     }
 
     /// The sequence to read after, so that the last `n` matches follow.
@@ -1327,6 +1524,7 @@ mod tests {
         };
         assert_eq!(store.next_matches(&user, 0, 10).0, vec![3]);
 
+        let generation = store.generation();
         // what a wipe does: the same file again, with one row blank
         let mut events: Vec<Event> = pack::read_file(&file, 1)
             .unwrap()
@@ -1343,6 +1541,8 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert_eq!(store.next_matches(&user, 0, 10).0, Vec::<u64>::new());
+        // what was read from the index before is not what it gives now
+        assert!(store.generation() > generation);
         assert_eq!(store.fetch(&[1, 2, 4], true).unwrap().len(), 3);
     }
 
@@ -1360,5 +1560,109 @@ mod tests {
         .unwrap();
         let store = Store::open(dir.path(), Vec::new()).unwrap();
         assert_eq!(all(&store), vec![1]);
+    }
+
+    #[test]
+    fn the_newest_matches_come_first_and_stop_below_the_bound() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut w = Writer::open(dir.path()).unwrap();
+        for n in 0..40 {
+            w.append(sample(n)).unwrap();
+        }
+        let store = Store::open(dir.path(), Vec::new()).unwrap();
+        wait_for(&store, 40);
+
+        let all = Filter::default();
+        assert_eq!(
+            store.prev_matches(&all, u64::MAX, 5, &|| false).unwrap(),
+            [40, 39, 38, 37, 36]
+        );
+        assert_eq!(
+            store.prev_matches(&all, 36, 3, &|| false).unwrap(),
+            [35, 34, 33]
+        );
+        assert!(store
+            .prev_matches(&all, 1, 3, &|| false)
+            .unwrap()
+            .is_empty());
+        assert!(store
+            .prev_matches(&all, u64::MAX, 0, &|| false)
+            .unwrap()
+            .is_empty());
+
+        // page by page it is what the forward scan gives, the other way
+        let pull_requests = Filter {
+            types: vec!["pull_request".into()],
+            ..Default::default()
+        };
+        let no_ci = Filter {
+            not_types: vec!["check_run".into()],
+            ..Default::default()
+        };
+        let of_repo = Filter {
+            repo: Some(10),
+            ..pull_requests.clone()
+        };
+        let thread = Filter {
+            repo: Some(10),
+            thread: Some((Thread::Pr, 1)),
+            ..Default::default()
+        };
+        let user = Filter {
+            user: Some(100),
+            ..Default::default()
+        };
+        for f in [&all, &pull_requests, &no_ci, &of_repo, &thread, &user] {
+            let mut forward = store.next_matches(f, 0, 1000).0;
+            forward.reverse();
+            let (mut back, mut before) = (Vec::new(), u64::MAX);
+            loop {
+                let page = store.prev_matches(f, before, 3, &|| false).unwrap();
+                let Some(&oldest) = page.last() else {
+                    break;
+                };
+                before = oldest;
+                back.extend(page);
+            }
+            assert!(!back.is_empty(), "{f:?}");
+            assert_eq!(back, forward, "{f:?}");
+        }
+        assert_eq!(
+            store
+                .prev_matches(&no_ci, u64::MAX, 100, &|| false)
+                .unwrap(),
+            store
+                .prev_matches(&pull_requests, u64::MAX, 100, &|| false)
+                .unwrap()
+        );
+
+        // what no event has, without a look at each entry
+        for none in [
+            Filter {
+                repo: Some(999),
+                ..Default::default()
+            },
+            Filter {
+                org: Some(999),
+                ..Default::default()
+            },
+            Filter {
+                types: vec!["release".into()],
+                ..Default::default()
+            },
+            Filter {
+                refs: vec!["no-such-branch".into()],
+                ..Default::default()
+            },
+        ] {
+            assert!(
+                store
+                    .prev_matches(&none, u64::MAX, 5, &|| false)
+                    .unwrap()
+                    .is_empty(),
+                "{none:?}"
+            );
+        }
+        assert_eq!(store.generation(), 0);
     }
 }
