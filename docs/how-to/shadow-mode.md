@@ -91,6 +91,28 @@ so the services keep their stream and their archive.
 Set it with `shadow.serveReads`, or after it. `shadow.receiveFirst =
 false` goes back.
 
+## Run the shadow by itself
+
+`shadow.alone = true` is the end of the rollout: the Go services and
+NATS do not run any more. The receiver of the shadow answers GitHub,
+its readers serve the SSE API, its backup and its daily timer go on,
+and nginx makes no copy of a delivery.
+
+- Set it when the daily files of both systems had the same events for
+  some days; see [Compare](#compare).
+- The data of NATS on the disk and the objects of the services in the
+  bucket stay where they are. Remove them by hand when they are of no
+  more use.
+- `shadow.s3DailyPrefix` says where the daily files of the shadow go.
+  They have the columns of the daily files of the services. With the
+  prefix of the services, `s3.daily.prefix` or `s3.keyPrefix` with
+  `-daily` appended, the one series of daily files goes on.
+- `metricsTargets` then has the units of the shadow only. Alerts and
+  dashboards that read the metrics of the services need the job names
+  of the shadow.
+- `shadow.alone = false` starts the services and NATS again. They have
+  no events from the time between.
+
 ## Compare
 
 The shadow units export the metrics of the services under the same
