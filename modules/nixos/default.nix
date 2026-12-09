@@ -54,6 +54,10 @@ let
   };
 
   readsFromShadow = cfg.shadow.enable && cfg.shadow.serveReads;
+  # which receiver answers GitHub, and which one gets the copy
+  shadowFirst = cfg.shadow.enable && cfg.shadow.receiveFirst;
+  firstReceiver = if shadowFirst then cfg.shadow.ingestListen else cfg.webhook.listen;
+  copyReceiver = if shadowFirst then cfg.webhook.listen else cfg.shadow.ingestListen;
   shadowDaily =
     cfg.shadow.enable && cfg.s3.bucket != null && cfg.s3.daily.enable && cfg.shadow.s3KeyPrefix != null;
 
@@ -210,6 +214,11 @@ in
         type = lib.types.bool;
         default = false;
         description = "Whether nginx sends the SSE API of `domain` to the readers of the shadow, and no longer to `sse.listen`. The event ids of the two are not the same numbers: a client that comes back with a `Last-Event-ID` of the other one starts at a wrong place, once.";
+      };
+      receiveFirst = lib.mkOption {
+        type = lib.types.bool;
+        default = false;
+        description = "Whether the receiver of the shadow answers the deliveries of GitHub, and the receiver of the services gets the copy. Without it, it is the other way. The receiver of the shadow keeps its socket when it starts again, so a deploy refuses no delivery; and what the readers of the shadow serve then does not depend on a copy.";
       };
       firstSequence = lib.mkOption {
         type = lib.types.ints.positive;
@@ -683,7 +692,7 @@ in
         enableACME = true;
         forceSSL = true;
         locations."= /webhook" = {
-          proxyPass = "http://${cfg.webhook.listen}";
+          proxyPass = "http://${firstReceiver}";
           # GitHub delivers up to 25 MB; the NixOS default of 10m would 413 them.
           # Only here: the host may serve other sites with the default.
           extraConfig = ''
@@ -695,11 +704,13 @@ in
             mirror_request_body on;
           '';
         };
-        # nginx sends a copy of each delivery here and drops the answer.
+        # nginx sends a copy of each delivery here and drops the answer: to
+        # the shadow, or with `shadow.receiveFirst` to the receiver of the
+        # services.
         # It still waits for it before it takes the next request of the
         # connection, so a shadow that hangs must be cut off soon.
         locations."= /octoflow-shadow" = lib.mkIf cfg.shadow.enable {
-          proxyPass = "http://${cfg.shadow.ingestListen}/webhook";
+          proxyPass = "http://${copyReceiver}/webhook";
           extraConfig = ''
             internal;
             proxy_connect_timeout 1s;

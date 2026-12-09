@@ -69,6 +69,28 @@ the whole history.
 `shadow.serveReads = false` goes back. The SSE server of the services
 then gets ids of the shadow, which are above all of its own.
 
+## Make the shadow the first receiver
+
+By default the receiver of the services answers GitHub, and nginx
+sends a copy of each delivery to the shadow. A copy has two seconds; a
+copy that fails is an event that the services have and the readers of
+the shadow do not.
+
+`shadow.receiveFirst = true` turns it around: the receiver of the
+shadow answers GitHub, and the receiver of the services gets the copy,
+so the services keep their stream and their archive.
+
+- The receiver of the shadow keeps its socket when it starts again. A
+  deploy refuses no delivery; the receiver of the services refuses
+  them for the moment of its restart.
+- What the readers of the shadow serve does not depend on a copy.
+- When the receiver of the services is down, GitHub sees nothing of
+  it. When the receiver of the shadow is down with its socket, GitHub
+  gets a `502`, and does not send the delivery again.
+
+Set it with `shadow.serveReads`, or after it. `shadow.receiveFirst =
+false` goes back.
+
 ## Compare
 
 The shadow units export the metrics of the services under the same
