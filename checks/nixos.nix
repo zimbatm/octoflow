@@ -676,6 +676,12 @@ pkgs.testers.runNixOSTest {
       # know that its document is the same: the same ETag from both
       assert counted("built") + counted("unchanged") == built + 1
       assert counted("not_modified") == kept + 1
+      # no search engine: the answer says so, and robots.txt keeps
+      # crawlers off the API and lets feed readers read the feeds
+      head = head_of(f"-f {url}")
+      assert "x-robots-tag: noindex" in head and head.count("vary: accept-encoding") == 1, head
+      robots = machine.succeed(f"{ask} -f http://127.0.0.1/robots.txt")
+      assert "Disallow: /events\n" in robots and "Disallow: /feed" not in robots, robots
       # a HEAD request has the headers and no body
       head = machine.succeed(f"{ask} -f -I {url}").lower()
       assert head.startswith("http/1.1 200") and f"etag: {etag.lower()}" in head, head

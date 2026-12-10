@@ -150,6 +150,10 @@ async fn cors(request: Request, next: Next) -> Response {
         header::ACCESS_CONTROL_EXPOSE_HEADERS,
         HeaderValue::from_static("ETag"),
     );
+    // The answers are data for programs, and not pages for a search
+    // engine. A feed stays open for feed readers, so robots.txt does not
+    // close it: this header keeps it out of an index.
+    headers.insert("x-robots-tag", HeaderValue::from_static("noindex"));
     response
 }
 
@@ -2349,6 +2353,7 @@ mod tests {
                 Some("etag"),
                 "{path}"
             );
+            assert_eq!(answer.header("x-robots-tag"), Some("noindex"), "{path}");
         }
         // a page that sets a header makes the browser ask first
         for path in ["/feed/repo/o/r", "/events", "/feeds.opml"] {

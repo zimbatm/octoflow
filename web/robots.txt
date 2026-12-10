@@ -1,0 +1,11 @@
+# The landing page is for everyone. The API is for programs that were
+# written for it: a stream never ends, and the status pages are numbers.
+# The feeds under /feed stay open for feed readers; their answers say
+# "X-Robots-Tag: noindex", as every answer of the API does.
+User-agent: *
+Disallow: /events
+Disallow: /stats
+Disallow: /status
+Disallow: /site
+Disallow: /health
+Disallow: /webhook

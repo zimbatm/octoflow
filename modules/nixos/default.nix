@@ -763,6 +763,8 @@ in
           root = "${cfg.webPackage}";
           tryFiles = "/index.html =404";
         };
+        # keeps crawlers off the API; the page and the feeds stay open
+        locations."= /robots.txt".root = "${cfg.webPackage}";
         # the Atom feeds and /feeds.opml, which only the Rust readers have
         locations."/feed" = {
           proxyPass = if readsFromShadow then "http://octoflow-readers" else "http://${cfg.sse.listen}";
@@ -786,8 +788,10 @@ in
             gzip on;
             gzip_proxied any;
             gzip_types application/atom+xml text/x-opml;
-            # not gzip_vary: a 304 that nginx answers from its copy does
-            # not go through the gzip filter, and must name the header too
+            # not gzip_vary, also when the host has it on: a 304 that nginx
+            # answers from its copy does not go through the gzip filter,
+            # and must name the header too
+            gzip_vary off;
             add_header Vary Accept-Encoding always;
           '';
         };
