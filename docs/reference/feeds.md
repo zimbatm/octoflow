@@ -191,6 +191,14 @@ the errors. A page of another site that sets `If-None-Match` or
 answers 204 with `Access-Control-Allow-Headers: *`. That permits every
 request header but `Authorization`: the server takes no credentials.
 
+## Crawlers
+
+Every answer of the read server has `X-Robots-Tag: noindex`: the feeds
+and the API are data, and not pages for a search engine. The
+`robots.txt` of the [NixOS module](nixos-module.md) keeps crawlers off
+`/events`, `/stats`, `/status` and `/site`. It does not name `/feed`:
+some feed readers obey `robots.txt`, and they must read the feeds.
+
 ## Metrics
 
 `octoflow_feed_requests_total{route,result}`, with `result` one of:
