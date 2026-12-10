@@ -9,6 +9,8 @@ version: [sse-openapi.yaml](sse-openapi.yaml).
 All routes answer `GET` with `text/event-stream` and
 `Access-Control-Allow-Origin: *`. `OPTIONS` answers 204.
 
+The Rust read server also gives each route as an [Atom feed](feeds.md).
+
 | Route | Subjects read |
 |---|---|
 | `/events` | `org.*.>`, `global.>` (every event once) |

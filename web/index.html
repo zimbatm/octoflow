@@ -113,6 +113,12 @@ pre { background: var(--code-bg); color: var(--code-ink); border-radius: 8px; pa
 .url { display: flex; gap: 6px; margin-bottom: 12px; }
 .url input { flex: 1; min-width: 0; padding: 7px 9px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--ink); }
 #code { white-space: pre-wrap; overflow-wrap: anywhere; }
+.feeds { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--line); }
+.feeds h3 { margin: 0 0 8px; font-size: 14px; }
+.feeds p { margin: 8px 0 0; font-size: 13px; color: var(--muted); }
+.feeds p a { margin-right: 10px; white-space: nowrap; }
+.scope a.feed { font-size: 13px; white-space: nowrap; }
+.scope a.feed[hidden], .feeds[hidden] { display: none; }
 .use ul { margin: 12px 0 0; padding-left: 18px; font-size: 13px; color: var(--muted); }
 .use ul code, .ref p code { background: var(--soft); padding: 1px 5px; border-radius: 4px; color: var(--ink); }
 .opts { display: flex; gap: 12px; flex-wrap: wrap; margin-bottom: 10px; font-size: 13px; align-items: center; }
@@ -201,6 +207,7 @@ footer { border-top: 1px solid var(--line); padding: 18px 0 40px; color: var(--m
             <span class="dot" id="dot" title="connecting"></span>
             <strong id="scope-name">Everything</strong>
             <code class="path" id="scope-path">/events</code>
+            <a class="feed" id="scope-feed" hidden rel="alternate" type="application/atom+xml" title="This stream as an Atom feed, for a feed reader">Atom feed</a>
             <span class="right">
                 <span class="time" id="shown-count"></span>
                 <button class="btn small" id="pause" type="button" aria-pressed="false">Pause</button>
@@ -249,6 +256,18 @@ footer { border-top: 1px solid var(--line); padding: 18px 0 40px; color: var(--m
                 <li>A browser that reconnects continues where it stopped. Other clients send <code>Last-Event-ID</code> with the last <code>id</code> they read.</li>
                 <li>A path takes a name or the numeric GitHub id. The id stays the same when a repository gets a new name.</li>
             </ul>
+            <div class="feeds" id="feeds" hidden>
+                <h3>Or follow it in a feed reader</h3>
+                <div class="url">
+                    <label class="sr" for="feed-url">Atom feed URL</label>
+                    <input id="feed-url" class="mono" readonly>
+                    <button class="btn" id="copy-feed" type="button">Copy</button>
+                </div>
+                <p id="feed-picks" hidden></p>
+                <p>The feed has the last 50 events of this stream, without the CI events. <code>type=</code> and <code>action=</code> select, as for the stream.
+                   Find a pull request or an issue above to get the feed of that one thread.
+                   <a id="feed-opml">All feeds of this server as OPML</a></p>
+            </div>
         </div>
     </aside>
 </div>
@@ -298,6 +317,8 @@ footer { border-top: 1px solid var(--line); padding: 18px 0 40px; color: var(--m
                     <tr><td><code>?since=2h</code></td><td>replay from a time (a duration, or RFC 3339), with no limit</td></tr>
                     <tr><td><code>?payload=none</code></td><td>events without their <code>payload</code></td></tr>
                     <tr><td><code>?type=a,b</code> <code>?action=x,y</code></td><td>keep only these event types or actions</td></tr>
+                    <tr class="feed-row" hidden><td><code>/feed</code>, <code>/feed/...</code></td><td>each route above as an Atom feed: put <code>/feed</code> in the place of <code>/events</code>. It takes <code>last</code> (200 at most), <code>type</code>, <code>action</code> and <code>ref</code>, and <code>action=merged</code> for the pull requests that were merged</td></tr>
+                    <tr class="feed-row" hidden><td><code>/feeds.opml</code></td><td>the feeds of this server, for the import of a feed reader</td></tr>
                     <tr><td><code>/stats</code></td><td>JSON: stored events and open streams</td></tr>
                     <tr><td><code>/status</code></td><td>JSON: events and refused deliveries for each minute of the last 24 hours</td></tr>
                 </tbody>
@@ -325,7 +346,16 @@ footer { border-top: 1px solid var(--line); padding: 18px 0 40px; color: var(--m
     The events are public GitHub activity of organizations that chose to send them here.</div></footer>
 
 <script>
-const SSE_BASE = (new URLSearchParams(location.search).get('sse') || location.origin).replace(/\/+$/, '');
+// The server of the streams: this origin, or the one that `?sse=` names.
+// Only http and https: the value comes from the address of the page, and
+// it is the start of every link and request that the page makes.
+const SSE_BASE = (() => {
+    try {
+        const asked = new URL(new URLSearchParams(location.search).get('sse') || location.origin);
+        if (asked.protocol === 'https:' || asked.protocol === 'http:') return (asked.origin + asked.pathname).replace(/\/+$/, '');
+    } catch (e) { /* not an address */ }
+    return location.origin;
+})();
 const BUFFER_MAX = 300;     // events kept in the page, with their payloads
 const REPLAY = 200;         // asked from the server when a stream opens
 const GROUPS = {
@@ -629,10 +659,47 @@ function snippet(url) {
     ].join('\n');
 }
 
+// the feed of the stream in view; `query` selects in it
+function feedUrl(query) {
+    const types = $('opt-type').value.split(',').map(s => s.trim()).filter(t => /^[a-z_]+$/.test(t)).join(',');
+    const q = query || (types ? 'type=' + types : '');
+    return SSE_BASE + scope.path.replace(/^\/events/, '/feed') + (q ? '?' + q : '');
+}
+
+// what people ask of a repository or of an organization, and of a person
+const FEED_PICKS = {
+    repo: [['new pull requests', 'type=pull_request&action=opened'], ['merged pull requests', 'type=pull_request&action=merged'],
+           ['new issues', 'type=issues&action=opened'], ['releases', 'type=release']],
+    user: [['review requests', 'type=pull_request&action=review_requested']],
+};
+FEED_PICKS.org = FEED_PICKS.repo;
+FEED_PICKS.all = FEED_PICKS.repo;
+
+// set when the server says that it has feeds: the Go server has none
+let hasFeeds = false;
+
 function renderUse() {
     const url = streamUrl();
     $('url').value = url;
     $('code').textContent = snippet(url);
+    $('feeds').hidden = $('scope-feed').hidden = !hasFeeds;
+    document.querySelectorAll('.feed-row').forEach(row => { row.hidden = !hasFeeds; });
+    if (!hasFeeds) return;
+    $('feed-url').value = feedUrl();
+    $('scope-feed').href = feedUrl();
+    // for a browser or an extension that looks for the feed of a page
+    let alternate = $('feed-alternate');
+    if (!alternate) {
+        alternate = el('link', { id: 'feed-alternate', rel: 'alternate', type: 'application/atom+xml' });
+        document.head.append(alternate);
+    }
+    alternate.href = feedUrl();
+    alternate.title = `${$('brand').textContent}: ${scope.label}`;
+    $('feed-opml').href = SSE_BASE + '/feeds.opml';
+    const picks = FEED_PICKS[scope.kind] || [];
+    $('feed-picks').replaceChildren('Ready feeds of this stream: ',
+        ...picks.map(([label, query]) => el('a', { href: feedUrl(query), rel: 'alternate', type: 'application/atom+xml' }, label)));
+    $('feed-picks').hidden = !picks.length;
 }
 
 function copy(text, button) {
@@ -707,6 +774,7 @@ function fetchSite() {
             document.title = site.title + ': live GitHub events';
         }
         if (site.intro) $('intro').textContent = site.intro;
+        if (site.feeds === true) { hasFeeds = true; renderUse(); }
         const streams = (site.streams || []).map(s => scopeOf(s.label, s.path)).filter(Boolean);
         if (streams.length) {
             $('featured').append(...streams.map(s =>
@@ -901,6 +969,7 @@ $('opt-since').addEventListener('input', renderUse);
 $('opt-slim').addEventListener('change', renderUse);
 $('copy-url').addEventListener('click', e => copy($('url').value, e.target));
 $('copy-code').addEventListener('click', e => copy($('code').textContent, e.target));
+$('copy-feed').addEventListener('click', e => copy($('feed-url').value, e.target));
 document.querySelectorAll('.tabs [role=tab]').forEach(tab => tab.addEventListener('click', () => {
     lang = tab.dataset.lang;
     document.querySelectorAll('.tabs [role=tab]').forEach(t => t.setAttribute('aria-selected', String(t === tab)));

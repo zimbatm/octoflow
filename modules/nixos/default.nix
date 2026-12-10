@@ -701,6 +701,17 @@ in
           'rt=$request_time len=$request_length '
           'uct=$upstream_connect_time uht=$upstream_header_time';
       '';
+      # A feed is one document for every reader of it, and feed readers
+      # ask again and again: nginx keeps each one for the minute that the
+      # server names (s-maxage), and then asks the server with the ETag of
+      # its copy.
+      proxyCachePath.octoflow_feed = {
+        enable = true;
+        keysZoneName = "octoflow_feed";
+        keysZoneSize = "10m";
+        maxSize = "256m";
+        inactive = "10m";
+      };
       # a reader that starts again refuses the connection, and nginx then
       # asks the other one: a deploy does not show to a client that connects.
       # max_fails=0: nginx never sets a reader aside. By default one refused
@@ -751,6 +762,34 @@ in
         locations."= /" = {
           root = "${cfg.webPackage}";
           tryFiles = "/index.html =404";
+        };
+        # the Atom feeds and /feeds.opml, which only the Rust readers have
+        locations."/feed" = {
+          proxyPass = if readsFromShadow then "http://octoflow-readers" else "http://${cfg.sse.listen}";
+          extraConfig = ''
+            limit_req zone=octoflow_req burst=20 nodelay;
+            proxy_cache octoflow_feed;
+            proxy_cache_key $scheme$host$request_uri;
+            # Many readers of one feed that is not in the cache: one request.
+            # The others wait for it as long as a reader may take: it waits
+            # up to 10 seconds for its turn, and then reads.
+            proxy_cache_lock on;
+            proxy_cache_lock_timeout 20s;
+            proxy_cache_lock_age 20s;
+            proxy_cache_revalidate on;
+            # Never a copy that is past its minute: a document with an
+            # event that was wiped since must not stay, also not while the
+            # readers are busy and refuse the request for the new one.
+            proxy_cache_use_stale off;
+            proxy_http_version 1.1;
+            proxy_set_header Connection "";
+            gzip on;
+            gzip_proxied any;
+            gzip_types application/atom+xml text/x-opml;
+            # not gzip_vary: a 304 that nginx answers from its copy does
+            # not go through the gzip filter, and must name the header too
+            add_header Vary Accept-Encoding always;
+          '';
         };
         locations."/" = {
           proxyPass = if readsFromShadow then "http://octoflow-readers" else "http://${cfg.sse.listen}";

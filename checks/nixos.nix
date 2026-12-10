@@ -622,6 +622,98 @@ pkgs.testers.runNixOSTest {
       machine.wait_for_open_port(8191)
       machine.wait_for_open_port(8181)
 
+    with subtest("a route is an Atom feed for every origin, and nginx keeps it for a minute"):
+      import xml.etree.ElementTree as ET
+      atom = "{http://www.w3.org/2005/Atom}"
+      ask = "curl -s -H 'Host: octoflow.test' -H 'Origin: https://other.example'"
+      url = "'http://127.0.0.1/feed/pr/numtide/x/7?last=5'"
+      def text(node, name):
+        value = node.findtext(f"{atom}{name}")
+        assert value is not None, name
+        return value
+      def counted(result):
+        return sum(
+          int(float(line.split()[-1]))
+          for port in (9191, 9193)
+          for line in machine.succeed(f"curl -sf http://127.0.0.1:{port}/metrics").splitlines()
+          if line.startswith("octoflow_feed_requests_total{") and f'result="{result}"' in line
+        )
+      def head_of(args):
+        return machine.succeed(f"{ask} -o /dev/null -D - {args}").lower()
+      before = counted("built")
+      feed = ET.fromstring(machine.succeed(f"{ask} -f {url}"))
+      entries = feed.findall(f"{atom}entry")
+      assert len(entries) == 5, len(entries)
+      assert text(feed, "id") == "http://octoflow.test/feed/pr/numtide/x/7?last=5"
+      assert text(feed, "title") == "Octoflow reads: numtide/x pull request #7"
+      for entry in entries:
+        assert text(entry, "title") == "PR #7 opened by zimbatm", text(entry, "title")
+        assert text(entry, "id").startswith("urn:octoflow:delivery:vm-"), text(entry, "id")
+      # the same document for the next readers: one of the two readers
+      # built it once
+      for _ in range(4):
+        machine.succeed(f"{ask} -f -o /dev/null {url}")
+      assert counted("built") == before + 1, f"{counted('built') - before} feeds were built for 5 requests"
+      head = head_of(f"-f {url}")
+      for line in ["content-type: application/atom+xml; charset=utf-8", "access-control-allow-origin: *", "access-control-expose-headers: etag", "cache-control: public, max-age=0, s-maxage=60", "vary: accept-encoding"]:
+        assert line in head, head
+      # as the reader sent it: a weak tag, and the hash of the document
+      etag = "W/" + [line.split(": ", 1)[1].strip() for line in head.splitlines() if line.startswith("etag: ")][0][2:]
+      assert etag.startswith("W/\"") and len(etag) == 36, etag
+      # a reader that has the document gets no body, and a page of another
+      # site may read that answer too
+      head = head_of(f"-H 'If-None-Match: {etag}' {url}")
+      assert head.startswith("http/1.1 304") and "access-control-allow-origin: *" in head and "vary: accept-encoding" in head, head
+      # the same question to a reader itself: it answers from what it
+      # kept for the address, and builds nothing
+      built, kept = counted("built") + counted("unchanged"), counted("not_modified")
+      for port in (8191, 8192):
+        head = machine.succeed(
+          f"curl -s -o /dev/null -D - -H 'Host: octoflow.test' -H 'If-None-Match: {etag}' 'http://127.0.0.1:{port}/feed/pr/numtide/x/7?last=5'"
+        ).lower()
+        assert head.startswith("http/1.1 304") and f"etag: {etag.lower()}" in head, head
+      # the reader that did not build it for nginx builds it once, to
+      # know that its document is the same: the same ETag from both
+      assert counted("built") + counted("unchanged") == built + 1
+      assert counted("not_modified") == kept + 1
+      # a HEAD request has the headers and no body
+      head = machine.succeed(f"{ask} -f -I {url}").lower()
+      assert head.startswith("http/1.1 200") and f"etag: {etag.lower()}" in head, head
+      # compressed for a reader that asks for it, under the same tag, and
+      # that reader gets the same tag with a 304
+      head = head_of(f"-f -H 'Accept-Encoding: gzip' {url}")
+      assert "content-encoding: gzip" in head and "vary: accept-encoding" in head and f"etag: {etag.lower()}" in head, head
+      head = head_of(f"-H 'Accept-Encoding: gzip' -H 'If-None-Match: {etag}' {url}")
+      assert head.startswith("http/1.1 304") and f"etag: {etag.lower()}" in head, head
+      # another form of the address is sent to the one form
+      head = head_of("'http://127.0.0.1/feed/pr/numtide/x/7?last=05'")
+      assert head.startswith("http/1.1 308") and "location: /feed/pr/numtide/x/7?last=5" in head, head
+      # a page that sets a header makes the browser ask first: for a feed
+      # and for a stream
+      for path in ["/feed/repo/numtide/x", "/events"]:
+        head = head_of(
+          "-X OPTIONS -H 'Access-Control-Request-Method: GET' "
+          f"-H 'Access-Control-Request-Headers: if-none-match,last-event-id' 'http://127.0.0.1{path}'"
+        )
+        assert head.startswith("http/1.1 204") and "access-control-allow-origin: *" in head and "access-control-allow-headers: *" in head, head
+      # an error is for every origin too, and nginx does not keep it: each
+      # one comes from a reader
+      for refused, status in [("/feed/repo/no/such", 404), ("/feed?nocache=1", 400)]:
+        for _ in range(2):
+          head = head_of(f"'http://127.0.0.1{refused}'")
+          assert head.startswith(f"http/1.1 {status}") and "access-control-allow-origin: *" in head, head
+      # the landing page asks the server whether it has feeds
+      machine.succeed(f"{ask} -f http://127.0.0.1/site | jq -e '.feeds == true'")
+      # the feeds of the site, for the import of a feed reader
+      opml = ET.fromstring(machine.succeed(f"{ask} -f http://127.0.0.1/feeds.opml"))
+      urls = [o.get("xmlUrl") for o in opml.iter("outline")]
+      assert urls[0] == "http://octoflow.test/feed/repo/111" and len(urls) == 5, urls
+      # the VM has no name service: the address of the feed, on this host
+      assert urls[2] == "http://octoflow.test/feed/repo/111?type=pull_request&action=merged", urls[2]
+      merged = ET.fromstring(machine.succeed(f"{ask} -f '{urls[2].replace('octoflow.test', '127.0.0.1')}'"))
+      assert text(merged, "title") == "Octoflow reads: repository 111 (pull_request, merged)"
+      assert not merged.findall(f"{atom}entry")
+
     with subtest("a delivery passes while the shadow is down"):
       machine.succeed("systemctl stop octoflow-rs-ingest.socket octoflow-rs-ingest.service")
       assert through_nginx("vm-shadow-down") == "200"
@@ -783,6 +875,13 @@ pkgs.testers.runNixOSTest {
       # public reads the event; nginx makes no copy for a receiver that is gone
       assert through_nginx("vm-alone") == "200"
       machine.wait_until_succeeds(shadow_has("vm-alone"), timeout=30)
+      # the day of this delivery, as the receiver has it: the test can run
+      # over midnight
+      alone_day = machine.succeed(
+        "(timeout 3 curl -sN 'http://127.0.0.1:8191/events?last=200&payload=none' || true) "
+        "| grep '\"id\":\"vm-alone\"' | grep -o '\"received_at\":\"[0-9-]*' | cut -d'\"' -f4 | head -n 1"
+      ).strip()
+      assert len(alone_day) == 10, alone_day
       machine.wait_until_succeeds(
         "(timeout 3 curl -sN -H 'Host: octoflow.test' 'http://127.0.0.1/events?last=5&payload=none' || true) | grep -q '\"id\":\"vm-alone\"'",
         timeout=30,
@@ -794,9 +893,9 @@ pkgs.testers.runNixOSTest {
       machine.succeed("systemctl is-active octoflow-rs-compact.timer")
       env = machine.succeed("systemctl show octoflow-rs-compact -p Environment --value")
       assert "S3_DAILY_PREFIX=github-events-daily" in env.split(), env
-      out = machine.succeed(f"S3_DAILY_PREFIX=github-events-daily {rs} compact --day {today}")
+      out = machine.succeed(f"S3_DAILY_PREFIX=github-events-daily {rs} compact --day {alone_day}")
       assert "daily=written" in out and "key=github-events-daily/" in out, out
-      machine.succeed(f"{s3get}/github-events-daily/{today}.parquet -o /tmp/alone-daily.parquet")
+      machine.succeed(f"{s3get}/github-events-daily/{alone_day}.parquet -o /tmp/alone-daily.parquet")
       rows = machine.succeed("duckdb -noheader -list -c \"select count(*) filter (where id = 'vm-alone') from '/tmp/alone-daily.parquet'\"").strip()
       assert rows == "1", f"the daily file has the delivery {rows} times"
       failed = machine.succeed("systemctl list-units --state=failed --no-legend | wc -l").strip()

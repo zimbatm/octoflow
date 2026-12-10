@@ -55,6 +55,7 @@ series per organization that delivers.
 |---|---|---|
 | `octoflow_sse_clients` | | open connections |
 | `octoflow_sse_events_sent_total` | `route` | `all`, `org`, `repo`, `user`, `pr`, `issue`, `type` |
+| `octoflow_feed_requests_total` | `route`, `result` | only `octoflow-rs serve`: requests for an [Atom feed](feeds.md). `result` is `built`, `unchanged` or `not_modified` (both a 304), `busy` (a 503: too many feeds at a time) or `error` |
 
 ## public-ingest
 
