@@ -865,7 +865,7 @@ mod tests {
             ids: vec!["delivery-50".into()],
             ..Default::default()
         };
-        admin::wipe(dir.path(), None, &selector, false)
+        admin::wipe(dir.path(), "", None, &selector, false)
             .await
             .unwrap();
         import(dir.path(), None, &[file], None).await.unwrap();

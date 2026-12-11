@@ -1,16 +1,21 @@
-# Query the Parquet archive
+# Query the Parquet files
 
-The s3 service writes one Parquet file per batch under
-`{S3_KEY_PREFIX}/{year}/{month}/{day}/{unix nanoseconds}.parquet`,
-zstd-compressed, one row per primary event. The columns are listed in
-[Event format](../reference/event-format.md#parquet-row).
+Octoflow has the events in two kinds of Parquet files, both
+zstd-compressed and with one row per event:
 
-With `octoflow compact` there is also one file per day, under
-`{S3_DAILY_PREFIX}/{YYYY-MM-DD}.parquet`, with the same columns. It is
-the file to read when the operator publishes the archive: see
-[The daily files over HTTPS](#the-daily-files-over-https).
+- **Packed files:** one for each five minutes, under
+  `{S3_KEY_PREFIX}/{year}/{month}/{day}/{first sequence}-{last sequence}.parquet`.
+  They are the backup, and the files that the readers serve from.
+- **Daily files:** with `octoflow-rs compact`, one for each UTC day,
+  under `{S3_DAILY_PREFIX}/{YYYY-MM-DD}.parquet`. It is the file to
+  read when the operator publishes the events: see
+  [The daily files over HTTPS](#the-daily-files-over-https).
 
-## The batch files with DuckDB
+The columns are in [Event format](../reference/event-format.md#packed-file).
+For a query, the daily files are the better source: sorted, and each
+event once.
+
+## The packed files with DuckDB
 
 ```sql
 INSTALL httpfs; LOAD httpfs;
@@ -42,11 +47,14 @@ ORDER BY received_at DESC
 LIMIT 20;
 ```
 
-`received_at` is a timestamp in UTC. For the local rustfs store from
-`make run`, read the files directly:
+`received_at` is a timestamp in UTC. A packed file has an empty row for
+an event that was [wiped](wipe-events.md): leave those out with
+`WHERE event <> ''`. On the host itself, and with the local setup of
+the tutorial, read the files of the data directory directly:
 
 ```sql
-SELECT * FROM read_parquet('.data/s3/octoflow/github-events/*/*/*/*.parquet');
+SELECT event, count(*) FROM read_parquet('.data/octoflow/parquet/*.parquet')
+WHERE event <> '' GROUP BY event;
 ```
 
 ## The daily files over HTTPS
@@ -165,9 +173,9 @@ GROUP BY day
 ORDER BY day;
 ```
 
-ClickHouse reads every daily file. It refuses the batch files that an
-Octoflow older than the `compact` command wrote, with `Page size out of
-bounds`: their page index is wrong. DuckDB and pyarrow read them all.
+An archive that began in November 2026 has some of its first batch
+files with a wrong page index. ClickHouse refuses those with `Page size
+out of bounds`. It reads every daily file.
 
 ### With Python
 
@@ -213,12 +221,16 @@ print(table.group_by("event").aggregate([("event", "count")]))
 ## With other tools
 
 Athena, Spark, Polars and pandas read the same layout; partition by the
-path's year, month and day. Each file holds at most 1000 events (the
-batch size) and at most `S3_BATCH_TIMEOUT` (one hour) of them, so a busy day has many
-small files. `octoflow compact` makes one file per day of them, see
+year, month and day of the path. A packed file has the events of five
+minutes, so a day has 288 small files. `octoflow-rs compact` makes one
+file per day of them, see
 [Publish a public dataset](publish-a-public-dataset.md).
 
 ## Retention
 
-Octoflow never deletes from the bucket. Set a lifecycle rule on the
-bucket for the retention you want.
+Octoflow deletes from the bucket only in a [wipe](wipe-events.md): the
+daily file of a day that the wipe left empty, and a copy of a packed
+file that an older version put under another day. The credentials of a
+wipe need the right to delete. Set a lifecycle rule on the bucket for the retention that
+you want. The retention of the units is for the disk: the days that the
+streams can replay.

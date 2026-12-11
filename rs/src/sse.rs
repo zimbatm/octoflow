@@ -447,7 +447,7 @@ async fn stream(
     ([(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")], sse).into_response()
 }
 
-/// The route as the Go server labels it: the kind, not the id.
+/// The route as the metrics label it: the kind, not the id.
 fn route_of(name: &str) -> &'static str {
     match name.split('-').next() {
         Some("org") => "org",
@@ -1433,7 +1433,8 @@ fn routes(api: Arc<Api>) -> Router {
 
 pub async fn run(data: &std::path::Path, listen: &str, metrics_listen: String) -> Result<()> {
     let env = |name: &str| std::env::var(name).unwrap_or_default();
-    // the name of the Go services, so one setting is for both
+    // the name that this setting had in the Go services before: the
+    // deployments have it
     let user_skip: Vec<String> = env("DISPATCH_USER_SKIP_EVENTS")
         .split(',')
         .filter(|t| !t.is_empty())

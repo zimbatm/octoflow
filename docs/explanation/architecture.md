@@ -1,175 +1,151 @@
 # Architecture
 
-Octoflow exists so that one webhook per organization can feed many
-consumers, none of which has to run a public endpoint, parse GitHub's
-signatures or keep its own history. This page explains the shape that
-follows from that goal and the trade-offs in it.
-
-## One stream, two stages
+Octoflow is one binary and one data directory. A receiver writes the
+deliveries of GitHub into the directory. Readers follow the directory
+and serve it. A backup copies it to a bucket. The processes share only
+the files.
 
 ```
-GitHub webhooks          Events API + GH Archive
-      |                            |
-   webhook                   public-ingest
-      |                            |
-      v                            v
-   github.events.org.{org_id}.{type}   github.events.global.{type}     (primary)
-                      |
-                  dispatcher
-                      |
-      repo.{repo_id}.{type}   user.{user_id}.{type}
-      pr.{repo_id}.{n}.{type} issue.{repo_id}.{n}.{type}                (fan-out)
-                      |
-        s3 (Parquet)   sse (browsers)   your consumers
+GitHub ── POST /webhook ──> receiver ──> wal/      log segments
+                                          │ every 5 minutes, or 64 MiB
+                                          v
+                                        parquet/  packed files
+                                          │
+                      ┌───────────────────┼───────────────────┐
+                      v                   v                   v
+                   readers             backup            daily job
+             SSE streams, feeds    S3: packed files    S3: one file per day
 ```
 
-The receiver does one thing: verify the signature, publish the event on
-its organization subject, and answer GitHub only after JetStream
-acknowledged. GitHub expects an answer within ten seconds, so nothing
-else happens on that path.
+## The receiver
 
-The dispatcher reads the primary subjects and republishes each event
-under every entity it concerns. This is the second stage. It runs
-asynchronously, can be slow or down without losing deliveries, and can
-grow new routing dimensions without touching the receiver. Consumers
-subscribe to exactly the slice they want and let JetStream do the
-filtering.
+`octoflow-rs ingest` takes a delivery in these steps:
 
-Both stages write into one stream. A single stream is one thing to
-back up, size and monitor, and it lets the SSE server replay and resume
-by one sequence number across every route. The price is that the same
-payload is stored once per subject it is routed to: with a repository,
-a sender and a pull request author that is four copies. Retention is
-seven days by default, so the cost is bounded, and the typeless PR and issue copies
-that an earlier design also wrote were dropped because they doubled the
-cost for a cosmetic gain. If the stream still grows too large,
-`NATS_STREAM_COPY_MAX_AGE` gives the copies a shorter life than the
-primary events.
+1. It checks the headers. A delivery with no signature, or with one
+   that has not the form of a signature, is refused before its body is
+   read, and so is one that says that it is larger than 25 MB.
+2. It reads the body, checks the signature against it, and checks that
+   it is JSON.
+3. It gives the delivery the next **sequence** and appends it to the
+   open log segment in `wal/`.
+4. It answers GitHub with 200.
 
-## The dispatcher keeps one map
+A delivery that GitHub sends again under the same delivery id is
+answered with 200 and stored once. The receiver knows the ids of the
+last 600,000 to 1,200,000 deliveries, also after a start.
 
-The fan-out of most events needs only the event. CI events are the
-exception: a `check_run`, `check_suite`, `workflow_run`, `workflow_job`
-or `status` event names a commit, and its `pull_requests` list is empty
-for a pull request from a fork, which is most pull requests of a public
-repository. "Is this pull request green?" could not be answered from
-the pr subject.
+Every 5 minutes, or at 64 MiB, the receiver closes the segment and packs
+it into one Parquet file in `parquet/`, named with the first and the last
+sequence that it holds. Then it removes the segment.
 
-So the dispatcher remembers the head commit of every pull request it
-sees, in the KV bucket `octoflow_heads`, and copies a CI event to the
-pull requests that have its commit as their head. A bounded cache in
-front of the bucket holds hits and misses, because CI events are over
-90% of the traffic of a busy repository and come in bursts per commit.
+systemd holds the port of the receiver. A delivery that arrives while
+the receiver starts again waits in the socket, so a deploy refuses no
+delivery.
 
-The map is an index, not a record. If the bucket is lost, the
-dispatcher creates it again on start and nothing fails: CI events get
-no pr copy until the next `pull_request` event of each pull request
-teaches its head again, and the copies missed in between are not
-written later. Every other copy is unaffected. A restart loses only the
-cache.
+## The sequence
 
-`octoflow reindex` fills this bucket, the name index and the status
-counts again from the events in the stream; see
-[Filling the buckets again](../reference/subjects.md#filling-the-buckets-again).
+Each event has one sequence, a number that rises with the time of
+arrival. It is the `id:` of the event in a stream, and a file name says
+which sequences the file holds. A row of a packed file has the sequence
+of the first row plus its place in the file.
 
-## Numeric ids in subjects
+A sequence never names two events:
 
-Organizations, repositories and users get renamed and transferred. A
-subscription on `repo.4542716.>` survives all of that; one on a name
-would not, and historical data would split in two. The parsed names are
-still in every message for display and logging.
+- A wiped event keeps its row and its sequence, and loses its content.
+- After a stop that was not clean, the receiver leaves 1,000,000
+  sequences unused. A client may have seen an event that the disk then
+  lost, and its sequence must not name another event.
 
-A person knows `NixOS/nixpkgs`, not 4542716, and GitHub limits lookups
-without a token to 60 per hour per address. Octoflow sees every name
-next to its id in the events it routes, so the dispatcher keeps a name
-index in the KV bucket `octoflow_names` and the SSE server accepts a
-name in a route. The name is resolved once, when the client connects;
-the subject still carries the id. The index is a convenience and not a
-record: it holds only names that an event carried, it keeps the old name
-after a rename, and it can be deleted and left to fill again.
+## The readers
 
-## Deduplication by message id
+`octoflow-rs serve` builds an index in memory from the packed files and
+the open segment: for each event its sequence, time, organization,
+repository, type and git ref, and lists of the events of each user,
+pull request and issue. It follows the directory with inotify, so a new
+event is in a stream some milliseconds after the receiver wrote it.
 
-GitHub can deliver the same event twice, and an operator can press
-"Redeliver". The receiver does not keep its own memory of what it saw;
-it relies on JetStream's duplicate window, keyed by the delivery id,
-which is also what makes "answer 200 only after the ack" safe: a
-redelivery after a failed ack is stored once. Fan-out copies get
-`<id>@<subject>` as their id so that a dispatcher retry after a partial
-fan-out completes it without storing anything twice. Public-ingest uses
-`gh-event-<id>` for both of its sources, so an event that the Events API
-and GH Archive both deliver is stored once.
+A request reads the index to find its events, and the files to get
+them. The index takes about 50 bytes for each event: 260 MB for 30 days
+of nixpkgs. It has no payloads.
 
-## Why every fan-out subject ends in the event type
+Two readers run on two ports. They build the same index from the same
+files, so both give an event the same sequence, and a client that loses
+its stream on one resumes on the other. A deploy restarts the first
+reader, and the second one only when the first one is ready.
 
-A subject such as `pr.{repo}.{n}.{type}` lets a consumer pick one pull
-request (`pr.{repo}.{n}.*`), all pull requests (`pr.{repo}.*.*`) or one
-event type across them (`pr.*.*.pull_request_review`) with wildcards,
-from one stored copy. Writing a second, typeless copy only saved the
-trailing `.*` and doubled the storage for those events.
+The readers have limits, so that many clients do not take the memory of
+the host: 1,000 streams for each reader, 4 reads of stored events at a
+time, and 16 replays that hold a chunk of about 4 MiB of payloads.
 
-## SSE replay
+The readers know a name (an organization, a repository, a user) from
+the events that they indexed. They do not ask GitHub.
 
-A browser that connects wants the last few events before the live ones,
-and after a reconnect wants the ones it missed. The stream sequence is
-the natural cursor for both. Finding "the last N events matching this
-route" is not a direct lookup, because the stream interleaves every
-subject; the server binary-searches the sequence space with temporary
-consumers and reads `NumPending`. It costs about twenty JetStream calls
-per connection and is exact. A cheaper approximation can replace it if
-many dashboards reconnect at once.
+## The backup and the daily file
 
-## The public status
+`octoflow-rs archive` uploads each packed file to the bucket, under
+`{prefix}/{YYYY}/{MM}/{DD}/{first}-{last}.parquet`. It keeps the
+sequence of the last file that it sent in `state/archive.cursor`. A
+file leaves the disk when it is in the bucket and older than the
+retention, 30 days by default. Without a bucket no file leaves the
+disk.
 
-`/status` shows a visitor the events per minute of the last 24 hours.
-The Prometheus counters cannot serve it: they are per process, start
-at zero on a restart, and the SSE server that answers is not the
-process that receives. The stream cannot serve it cheaply either: a
-count per minute is a consumer per minute.
+`octoflow-rs compact` runs once a day. It writes the events of one UTC
+day into one file, `{daily prefix}/{YYYY-MM-DD}.parquet`, sorted and
+with each delivery id once. This is the file for a
+[public dataset](../how-to/publish-a-public-dataset.md).
 
-So the counts go to a KV bucket, one key per hour with 60 counts. The
-dispatcher counts the events: it sees each primary event one time,
-whether the webhook receiver, public-ingest or a restore published it,
-and its durable consumer continues after a restart. It counts under
-the store time of the message, so a backlog lands in the right
-minutes. The webhook receiver counts the deliveries it refuses, because
-only it sees them. Both write at most every 5 seconds per key.
+## The data directory
 
-The cost: the chart follows the dispatcher. When the dispatcher is
-down, the newest minutes stay at zero until it is back. The time of
-the last event comes from the stream and shows that events still
-arrive.
+| Path | Content | Written by |
+|---|---|---|
+| `wal/` | the open log segment | the receiver |
+| `parquet/` | the packed files | the receiver; `wipe`, `restore` and `import` by hand |
+| `state/first.sequence` | the lowest sequence that the directory ever gave | the receiver, `import` |
+| `state/archive.cursor` | the last sequence that is in the bucket | the backup |
+| `state/refused.log` | the times of the refused deliveries, for `/status` | the receiver |
+| `state/import.plan` | an import that is not finished | `import` |
 
-## One binary
+The readers have the directory read-only.
 
-The services share configuration, a NATS connection, stream setup,
-signal handling and shutdown. They are subcommands of one binary so
-that this is written once, and `octoflow all` runs them in one process
-for a small deployment. The NixOS module still runs one unit per
-service so that each can be restarted and watched on its own.
+## Why no broker and no database
 
-## What Octoflow is not
+The first Octoflow had a message broker between the receiver and the
+other services. The broker held the events in memory maps, and took up
+to 6.5 GB for a month of nixpkgs. A replay made it read its stream,
+and it stored no new event meanwhile.
 
-It does not transform or enrich events, does not proxy the GitHub API,
-and does not serve as a store of record beyond the Parquet archive.
-Consumers that need more than the payload call GitHub themselves.
+The events are a log: they arrive in order, and nothing changes them
+later. Files that are written once fit that, and the operating system
+caches them. A reader that needs an old event reads a file; it asks no
+other process, and it holds no one.
 
-## Capacity
+## Numbers
 
-Measured on 2026-11-01 on a laptop, `octoflow all` and nats-server on
-the same machine, 3000 `pull_request` deliveries of 314 bytes sent by
-16 parallel curl processes, no S3:
+On one host with nixpkgs as its source, about 180,000 events a day:
 
 | | |
 |---|---|
-| Receiver | 1370 deliveries/s, 0.5 ms per request on average |
-| Publish to JetStream | 0.4 ms on average, 21000 publishes |
-| Dispatcher | caught up within 10 ms of the last delivery |
-| Stream growth | 7 messages and 4.8 KB per event: the primary, a repo copy, four user copies, a pr copy |
+| Answer to GitHub | 1 to 3 ms |
+| Receiver memory | less than 100 MB |
+| Reader memory | about 200 MB each, for 30 days in the index |
+| Disk | about 30 MB a day of packed files |
+| A day of events as one file | about 45 MB |
+| 1,000 streams, 600 with a replay of 1,000 events, 500 live events in a second | a reader took 300 MB |
 
-The curl processes were the bottleneck, not the services. For scale:
-the GitHub Events API of a busy repository yields a few events per
-second. A delivery of 25 MB takes about 60 ms end to end.
+## Models
 
-The numbers come from `scripts/load.sh`; rerun it after a change to the
-hot path.
+`rs/spec/` has two [Quint](https://quint-lang.org) models of the parts
+where an error loses or repeats events:
+
+| Model | Covers | Invariants |
+|---|---|---|
+| `wal.qnt` | append, sync, rotate, pack, remove, and a start after a clean stop, a kill and a power loss | no delivery with a 200 is lost without a power loss; a power loss loses only what was not synced; a sequence never names two events, on disk or for a client |
+| `handover.qnt` | one client that reads the history and then the live events, with a channel that drops messages | the client gets every event of its route up to its cursor, once, in order |
+
+```console
+$ cd rs/spec
+$ quint run wal.qnt --invariant=safe --max-steps=50 --max-samples=200000
+$ quint run handover.qnt --invariant=safe --max-steps=60 --max-samples=200000
+```
+
+`quint run` tries random runs; it is a search for an error, not a proof.

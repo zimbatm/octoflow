@@ -1,6 +1,6 @@
 //! Counters, gauges and histograms in the Prometheus text format. The
-//! names are those of the Go services where the meaning is the same, so
-//! one query compares the two by the `job` label of the scrape.
+//! names are those that the Go services had before, where the meaning is
+//! the same: the dashboards and the alerts kept them.
 
 use anyhow::Result;
 use std::collections::BTreeMap;

@@ -217,7 +217,20 @@ pub fn pack_segment(data: &Path, segment: &Path) -> Result<Option<PathBuf>> {
     };
     writer.write(&part)?;
     packed += part.len();
-    let out = writer.finish()?;
+    let out = match writer.finish_unnamed()? {
+        None => None,
+        Some((tmp, named)) => {
+            if named.exists() {
+                // Packed before, and the segment stayed. That file is
+                // the truth: a wipe can have changed it since.
+                fs::remove_file(&tmp)?;
+            } else {
+                fs::rename(&tmp, &named)?;
+                File::open(wal::parquet_dir(data))?.sync_all()?;
+            }
+            Some(named)
+        }
+    };
     match damage {
         None => fs::remove_file(segment)?,
         Some(why) => {
@@ -529,7 +542,8 @@ pub fn wiped(e: &Event) -> Event {
 }
 
 /// The file of one day for a public dataset: the columns of the daily
-/// file of the Go services, in their order, and nothing else.
+/// file that the Go services wrote before, in their order, and nothing
+/// else: the files of both are one series.
 pub struct DailyWriter {
     writer: ArrowWriter<File>,
     schema: SchemaRef,

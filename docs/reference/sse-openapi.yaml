@@ -3,24 +3,27 @@ info:
   title: Octoflow SSE API
   version: 0.1.0
   description: |
-    Server-Sent Events for GitHub events stored in JetStream. Every route
-    streams `text/event-stream`. Each event is a named SSE event whose
-    `event` field is the GitHub event type, whose `id` is the JetStream
-    stream sequence, and whose `data` is a `GitHubEvent` JSON document.
+    Server-Sent Events for the GitHub events that Octoflow has. Every
+    route streams `text/event-stream`. Each event is an unnamed SSE event
+    whose `id` is the sequence of the event and whose `data` is a
+    `GitHubEvent` JSON document; the GitHub event type is in its `event`
+    field.
 
     The org, repo, user, pr and issue routes take a numeric GitHub id or
-    a GitHub name. A name is resolved from the name index, which holds
-    the names of the events that Octoflow has routed.
+    a GitHub name. The server knows a name from the events that it has.
+
+    Each route is also an Atom feed, with `/feed` in the place of
+    `/events`; see feeds.md.
 
 servers:
-  - url: http://localhost:8080
-    description: Local SSE server
+  - url: http://127.0.0.1:8191
+    description: A local reader
 
 paths:
   /events:
     get:
-      summary: Stream every event once
-      description: Reads the primary subjects, so fan-out copies are not repeated.
+      summary: Stream every event
+      description: Every event that the receiver took, once.
       operationId: streamAllEvents
       parameters:
         - $ref: '#/components/parameters/Last'
@@ -386,11 +389,9 @@ components:
       name: type
       in: query
       description: |
-        Comma-separated GitHub event types to read, at most 100. Each type
-        takes the place of the last wildcard of the route's subjects, so
-        `last` counts only events of these types. On
-        `/events/type/{event_type}` the list must contain the type of the
-        route and changes nothing.
+        Comma-separated GitHub event types to read. `last` counts only
+        events of these types. On `/events/type/{event_type}` a list
+        without the type of the route selects nothing.
       schema:
         type: string
         pattern: '^[a-z_]+(,[a-z_]+)*$'
@@ -428,10 +429,12 @@ components:
       name: Last-Event-ID
       in: header
       description: |
-        The `id` of the last event received, a JetStream stream sequence.
-        Browsers send it on reconnect; the stream resumes after it. Not
-        capped: every later event of the subjects follows. An id older
-        than the stream starts at its first message.
+        The `id` of the last event received, its sequence. Browsers send
+        it on reconnect; the stream goes on after it, with no maximum. An
+        id older than the stored events starts at the first one. An id
+        below the lowest sequence that the data directory ever gave (less
+        one), or 1,000,000 or more above its last event, starts at the
+        live end, and the `connected` event then has `"reset": true`.
       schema:
         type: string
         example: "1842"
@@ -440,14 +443,15 @@ components:
     BadRequest:
       description: A query parameter has a bad value; the body says which
       content:
-        text/plain:
+        application/json:
           schema:
-            type: string
-            example: 'type: "Push" is not an event type; give lower-case letters and underscores, with commas between types'
+            $ref: '#/components/schemas/Error'
+          example:
+            error: type must be a list of event types
     UnknownName:
       description: |
-        The name is not in the name index, or is not a valid GitHub name.
-        Octoflow only knows the names it has seen in an event.
+        The server has no event with this name. It only knows the names
+        that it has seen in an event; the numeric id always works.
       content:
         application/json:
           schema:
@@ -455,13 +459,13 @@ components:
           example:
             error: octoflow has no event of this repository; it only knows the names it has seen in an event
     NoIndex:
-      description: The server could not read the name index. The id routes still work.
+      description: This reader has 1,000 streams already.
       content:
         application/json:
           schema:
             $ref: '#/components/schemas/Error'
           example:
-            error: the name index does not answer; use the numeric id
+            error: too many clients
     SSEStream:
       description: SSE stream established
       headers:
@@ -482,14 +486,14 @@ components:
               then one unnamed event per GitHub event (the type is in the
               data), and a `: heartbeat`
               comment every 30 seconds while idle. An `error` event ends the
-              stream when the server could not read from JetStream.
+              stream when a stored event could not be read.
           examples:
             connected:
               value: |
                 retry: 5000
 
                 event: connected
-                data: {"status":"connected","stream_id":"org-487568","subjects":"github.events.org.487568.>"}
+                data: {"after":1000280461,"status":"connected","stream_id":"org-487568"}
 
             pull_request:
               value: |
@@ -506,12 +510,12 @@ components:
 
     GitHubEvent:
       type: object
-      description: The stored event, as published by the webhook receiver or public-ingest.
+      description: The stored event.
       required: [id, event, received_at]
       properties:
         id:
           type: string
-          description: GitHub delivery id, or gh-event-<id> for public-ingest
+          description: GitHub delivery id
         event:
           type: string
           description: GitHub event type
@@ -541,11 +545,6 @@ components:
         payload:
           type: object
           description: The raw GitHub webhook payload; absent only with `payload=none`
-        metadata:
-          type: object
-          additionalProperties:
-            type: string
-          description: Only on public-ingest events; source, github_event_id, created_at
 
     Stats:
       type: object

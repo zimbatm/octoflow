@@ -1,92 +1,99 @@
 # NixOS module
 
-`nixosModules.default` of the flake, defined in
-`modules/nixos/default.nix`. Options live under `services.octoflow`.
+`nixosModules.default` of the flake, under `services.octoflow`. See
+[Deploy on NixOS](../how-to/deploy-on-nixos.md) for a walk through it.
 
 ## Options
 
 | Option | Type | Default | Meaning |
 |---|---|---|---|
-| `enable` | bool | `false` | |
-| `package` | package | the flake's package | |
-| `webPackage` | package | the flake's `web` package | directory with the landing page, served by nginx at `/` |
-| `natsUrl` | string | `nats://127.0.0.1:4222` | `NATS_URL` of every unit |
-| `environment` | attrs of string | `{ }` | environment of every unit, for the settings they must share: `NATS_STREAM_MAX_AGE`, `NATS_STREAM_COPY_MAX_AGE`, `NATS_STREAM_MAX_BYTES`; see [configuration](configuration.md) |
-| `nats.enable` | bool | `true` | run `services.nats` with JetStream on 127.0.0.1 and `max_payload` 32 MiB |
-| `domain` | string or null | `null` | when set, nginx serves it with ACME: the dashboard at `/`, `= /webhook` to the receiver, everything else to the SSE server with buffering off and a 1 h read timeout. It also sets `services.nginx.enableReload` by default, so a config change does not restart nginx and refuse deliveries |
-| `metricsListen` | attrs of string | `webhook = "127.0.0.1:9180"`, `dispatcher = ...9181`, `sse = ...9182`, `s3 = ...9183`, `public-ingest = ...9184`, `nats = ...9185` | `METRICS_LISTEN_ADDR` per service; `""` disables one. `nats` runs `prometheus-nats-exporter` against the local server, whose monitoring port is then 127.0.0.1:8222 |
-| `metricsTargets` | attrs of string, read-only | | the entries of `metricsListen` that something listens on: no `s3` without a bucket, no `public-ingest` without repositories, no `nats` without the local server; build a scrape configuration from it |
-| `webhook.listen` | string | `127.0.0.1:8180` | `WEBHOOK_LISTEN_ADDR` |
-| `webhook.environmentFile` | path or null | `null` | systemd `EnvironmentFile` with `WEBHOOK_SECRET=`; without a secret the unit fails unless the file sets `WEBHOOK_ALLOW_UNSIGNED=true` |
-| `webhook.accessLog` | string | `syslog:server=unix:/dev/log` | where nginx logs `/webhook`; the line is the combined format, then `rt=` the seconds the request took, `len=` the bytes received, `uct=` the seconds to connect to the receiver and `uht=` the seconds until its reply; `-` is a step that did not end |
-| `shadow.enable` | bool | `false` | run the Rust rewrite beside the services: nginx sends it a copy of each delivery, and it serves nothing public; see [Shadow mode](../how-to/shadow-mode.md) |
-| `shadow.ingestListen` | string | `127.0.0.1:8190` | where the shadow receiver listens |
-| `shadow.serveListen` | string | `127.0.0.1:8191` | the SSE API of the shadow |
-| `shadow.secondServeListen` | string or null | `127.0.0.1:8192` | the address of a second reader; `null` runs one reader |
-| `shadow.alone` | bool | `false` | the Rust system runs by itself: no Go services, no NATS, no copy of the deliveries; its receiver answers GitHub and its readers serve the SSE API |
-| `shadow.s3DailyPrefix` | string or null | `s3KeyPrefix` with `-daily` | first path element of the daily files of the shadow; with `alone` it can be the one of the services, so the one series of daily files goes on |
-| `shadow.receiveFirst` | bool | `false` | the receiver of the shadow answers the deliveries of GitHub, and the receiver of the services gets the copy; without it, it is the other way |
-| `shadow.serveReads` | bool | `false` | nginx sends the SSE API of `domain` to the readers of the shadow, and no longer to `sse.listen`; the event ids of the two differ |
-| `shadow.firstSequence` | number | `1` | the sequence of the first event of a data directory that has none; above 1 it leaves room below for `octoflow-rs import`; no effect on a directory that has events |
-| `shadow.memoryMax` | attrs of string | `ingest` 256M, `serve` 1G, `archive` 128M, `compact` 1G | the memory that each unit of the shadow may use, by its command, with no swap; past it the kernel stops that unit |
-| `shadow.s3KeyPrefix` | string or null | `github-events-rs` | where the shadow uploads its Parquet files in `s3.bucket`; `null` uploads nothing |
-| `shadow.retentionDays` | number | `30` | days that an uploaded file stays on the disk; `0` keeps all |
-| `site.title` | string | `Octoflow` | `SITE_TITLE`, the name on the landing page |
-| `site.intro` | string or null | `null` | `SITE_INTRO`, the introduction on the landing page |
-| `site.streams` | attrs of string | `{ }` | `SITE_STREAMS`: label to SSE route, the streams the landing page offers first |
-| `sse.listen` | string | `127.0.0.1:8181` | `SSE_LISTEN_ADDR` |
-| `s3.bucket` | string or null | `null` | `S3_BUCKET`; the s3 unit exists only when set |
-| `s3.endpoint` | string or null | `null` | `S3_ENDPOINT` |
-| `s3.region` | string | `auto` | `AWS_REGION`; Hetzner Object Storage expects its location such as `fsn1`, R2 `auto` |
-| `s3.keyPrefix` | string | `github-events` | `S3_KEY_PREFIX` |
-| `s3.environmentFile` | path or null | `null` | `AWS_ACCESS_KEY_ID=` and `AWS_SECRET_ACCESS_KEY=` |
-| `s3.daily.enable` | bool | `false` | run `octoflow compact` on a timer: one Parquet file per day, the file to [publish as a dataset](../how-to/publish-a-public-dataset.md); needs `s3.bucket`; makes nothing public |
-| `s3.daily.prefix` | string or null | `null` | `S3_DAILY_PREFIX`; `null` is `keyPrefix` with `-daily` appended. Run `octoflow wipe` with the same value |
-| `s3.daily.onCalendar` | string | `*-*-* 03:00:00 UTC` | when the timer runs, a systemd calendar expression |
-| `publicIngest.repos` | list of string | `[]` | `PUBLIC_REPOS`; the public-ingest unit exists only when non-empty |
-| `publicIngest.environmentFile` | path or null | `null` | `GITHUB_TOKEN=` |
+| `enable` | bool | `false` | run Octoflow |
+| `package` | package | `octoflow-rs` of the flake | the binary |
+| `webPackage` | package | `web` of the flake | directory with the landing page and `robots.txt`, served by nginx. It is apart from `package`, so a change to the page restarts no unit |
+| `environment` | attrs of strings | `{}` | environment of every unit, for example `DISPATCH_USER_SKIP_EVENTS` |
+| `domain` | string or null | `null` | when set, nginx serves it with ACME: the landing page at `/`, `= /webhook` to the receiver, `/feed` to the readers through a cache, everything else to the readers with buffering off and a 1 h read timeout |
+| `webhook.listen` | string | `127.0.0.1:8190` | address of the receiver; systemd holds it |
+| `webhook.environmentFile` | path or null | `null` | systemd EnvironmentFile with `WEBHOOK_SECRET=` |
+| `webhook.accessLog` | string | `syslog:server=unix:/dev/log` | where nginx logs `/webhook`; the line is the combined format, then `rt=` the seconds the request took, `len=` the bytes received, `uct=` and `uht=` the time to connect to the receiver and to its answer |
+| `serve.listen` | string | `127.0.0.1:8191` | address of the first reader |
+| `serve.secondListen` | string or null | `127.0.0.1:8192` | address of the second reader; `null` runs one reader |
+| `firstSequence` | positive integer | `1` | the sequence of the first event of a data directory that has none; see [Import an older archive](../how-to/import-an-archive.md) |
+| `memoryMax` | attrs of strings | `ingest = "256M"`, `serve = "1G"`, `archive = "128M"`, `compact = "1G"` | systemd `MemoryMax` of each unit, by its command, with no swap |
+| `retentionDays` | integer | `30` | days that a file stays on the disk after it is in the bucket; `0` keeps all |
+| `site.title` | string | `Octoflow` | name of the deployment on the landing page and in feed titles |
+| `site.intro` | string or null | `null` | introduction on the landing page |
+| `site.streams` | attrs of strings | `{}` | streams that the landing page offers first, as label to SSE route; also the feeds of `/feeds.opml` |
+| `s3.bucket` | string or null | `null` | bucket of the backup; the backup runs only when it is set |
+| `s3.endpoint` | string or null | `null` | for a store that is not AWS |
+| `s3.region` | string | `auto` | |
+| `s3.keyPrefix` | string or null | `null` | first path element of the packed files; needed with `s3.bucket`. No default: a host with a backup must keep the prefix that it had |
+| `s3.environmentFile` | path or null | `null` | EnvironmentFile with `AWS_ACCESS_KEY_ID=` and `AWS_SECRET_ACCESS_KEY=` |
+| `s3.daily.enable` | bool | `false` | write one Parquet file per day, on a timer |
+| `s3.daily.prefix` | string or null | `null` | first path element of the daily files; the default is `keyPrefix` with `-daily` |
+| `s3.daily.onCalendar` | string | `*-*-* 03:00:00 UTC` | when the daily file is written |
+| `metricsListen` | attrs of strings | `rs-ingest = "127.0.0.1:9190"`, `rs-serve = "127.0.0.1:9191"`, `rs-serve-2 = "127.0.0.1:9193"`, `rs-archive = "127.0.0.1:9192"` | `/metrics` address of each unit; an empty string disables it |
+| `metricsTargets` | attrs of strings, read-only | | the entries of `metricsListen` for the units of this configuration: no `rs-archive` without a bucket, no `rs-serve-2` without a second reader, and no other key |
 
 ## Units
 
-| Unit | Runs | Exists when |
+| Unit | Runs | Notes |
 |---|---|---|
-| `octoflow-webhook` | `octoflow webhook` | always |
-| `octoflow-webhook.socket` | holds `webhook.listen` and hands it to the service, so a delivery that arrives during a restart waits and is not refused; the service has `stopIfChanged = false`, so a `nixos-rebuild switch` restarts it and leaves the socket open | always |
-| `octoflow-dispatcher` | `octoflow dispatcher` | always |
-| `octoflow-sse` | `octoflow sse` | always |
-| `octoflow-s3` | `octoflow s3` | `s3.bucket` is set |
-| `octoflow-compact` | `octoflow compact`, a oneshot: the daily file of yesterday | `s3.bucket` is set and `s3.daily.enable` |
-| `octoflow-compact.timer` | starts `octoflow-compact` at `s3.daily.onCalendar`; `Persistent`, so a host that was down at that time runs it when it is back | same |
-| `octoflow-public-ingest` | `octoflow public-ingest` | `publicIngest.repos` is non-empty |
+| `octoflow-rs-ingest.socket` | | holds `webhook.listen`, so a delivery waits while the receiver starts again |
+| `octoflow-rs-ingest.service` | `octoflow-rs ingest` | a deploy restarts it and leaves the socket open |
+| `octoflow-rs-serve.service` | `octoflow-rs serve` | ready when its index is loaded |
+| `octoflow-rs-serve-2.service` | `octoflow-rs serve` | a deploy leaves it alone; the first reader starts it again when the first one is ready |
+| `octoflow-rs-archive.service` | `octoflow-rs archive` | only with `s3.bucket` |
+| `octoflow-rs-compact.timer`, `.service` | `octoflow-rs compact` | only with `s3.daily.enable` |
 
-Every unit: `DynamicUser`, `Restart=always` after 5 s, `ProtectSystem=strict`,
-`ProtectHome`, `PrivateTmp`, `NoNewPrivileges`, kernel and cgroup
-protection, `AF_INET`, `AF_INET6` and `AF_UNIX` only. All set
-`NATS_STREAM_REPLICAS=1` and wait for `network-online.target` and, when
-`nats.enable`, `nats.service`.
+The units run as the dynamic user `octoflow-rs` and share
+`/var/lib/octoflow-rs`. The readers have it read-only. The receiver and
+the readers reach only this host; the backup and the daily job reach
+the bucket. Each unit has a memory limit, and past it the kernel stops
+that unit and no other one.
 
-`octoflow-compact` has the same hardening and the environment of
-`octoflow-s3`. It differs in three points: it does not restart, so a
-failed run waits for the next timer; it does not wait for
-`nats.service`; and it has no metrics address. Its result is one line in
-the journal: `journalctl -u octoflow-compact`.
+The names have `rs` in them from the time when these units ran beside
+the Go services that they replaced. A new name would be a new data
+directory.
 
-With `domain` set, nginx terminates TLS, proxies `/webhook` and the SSE
-routes, accepts bodies up to 25 MB on `/webhook`, and limits each client address to
-20 open streams and 10 requests per second on the SSE routes. `/webhook`
-is not rate limited: GitHub does not retry a refused delivery.
+## Options from before
 
-The landing page is served at `/` from `webPackage`, which is apart from the binary so that a change to the page restarts no service; it reads
-the SSE routes from its own origin. Any other static server can serve the
-same file, opened with `?sse=https://<domain>`.
+| Old option | Now |
+|---|---|
+| `shadow.ingestListen`, `shadow.serveListen`, `shadow.secondServeListen` | `webhook.listen`, `serve.listen`, `serve.secondListen` |
+| `shadow.firstSequence`, `shadow.memoryMax`, `shadow.retentionDays`, `shadow.package` | the same name without `shadow.` |
+| `shadow.s3KeyPrefix`, `shadow.s3DailyPrefix` | `s3.keyPrefix`, `s3.daily.prefix` |
+| `shadow.enable`, `shadow.alone`, `shadow.serveReads`, `shadow.receiveFirst`, `natsUrl`, `nats.enable`, `sse.listen`, `publicIngest.*` | removed; a configuration that sets one gets an error that says so |
+
+An old name in the first three rows still works and gives a warning.
+
+When you move a host from the old names, set the three values that its
+data depends on to what they were: `firstSequence`, `s3.keyPrefix` (the
+value of `shadow.s3KeyPrefix`, or `github-events-rs` if it was not set)
+and `s3.daily.prefix` (the value of `shadow.s3DailyPrefix`, if it was
+set). Four option names had another meaning before, for the Go
+services: `package`, `webhook.listen`, `s3.keyPrefix` and
+`s3.daily.prefix`. A value from that time must go: put the value of the
+Rust system in its place, or leave the option out for its default. A
+host that set `webhook.listen` to the address of the Go receiver would
+move its receiver there.
+
+## nginx
+
+With `domain` set, nginx terminates TLS and has these locations:
+
+| Location | Goes to | Notes |
+|---|---|---|
+| `= /webhook` | the receiver | bodies up to 25 MB; its own log format; no rate limit, because GitHub does not retry |
+| `= /` | the landing page | a file of `webPackage` |
+| `= /robots.txt` | a file of `webPackage` | keeps crawlers off the API; the feeds stay open for feed readers |
+| `/feed` | the readers | a cache of one minute for each feed, compression, at most 10 requests in a second for one address |
+| `/` | the readers | no buffering, 1 h read timeout, at most 20 connections and 10 requests in a second for one address |
+
+A reader that starts again refuses the connection, and nginx asks the
+other one. A change of the nginx configuration reloads nginx and does
+not restart it.
 
 ## Test
 
-`checks/nixos.nix` boots a VM with the module, rustfs as the S3 store
-and a webhook secret, then checks: a forged delivery gets 401 and a
-signed one 200; the event arrives once on the org, repo and pr SSE
-routes; every unit serves metrics and the dispatcher counted the event;
-stopping the s3 unit uploads the batch; a restore brings a lost stream
-back; the compaction unit runs, `octoflow compact` writes a daily file
-that DuckDB reads and restore does not; a wipe removes the event from
-the stream, the batch file and the daily file. `nix flake check` runs it.
+`checks/nixos.nix` is the VM test of the module; `nix flake check` runs
+it.

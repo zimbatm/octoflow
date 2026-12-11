@@ -3,7 +3,7 @@
 # create-bucket.sh - Create $S3_BUCKET on the local rustfs server
 #
 # Only for local development. In production the bucket exists already and
-# the s3-worker credential should not be allowed to create buckets.
+# the credential of the backup should not be allowed to create buckets.
 #
 set -euo pipefail
 

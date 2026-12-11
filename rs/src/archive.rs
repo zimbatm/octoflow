@@ -69,6 +69,31 @@ pub fn key_of(path: &Path, prefix: &str) -> Result<Key> {
     )))
 }
 
+/// The endpoint that the client of `open` uses, for the name of a place;
+/// `None` for the one of AWS for the region. The same rules as the
+/// library: its S3 variable wins over the endpoint that is given, and
+/// that one over its generic variables. It reads a variable when the
+/// name begins with `AWS_`, in any case of the rest. Of the two generic
+/// ones it takes one in the order of the environment, so both are named.
+pub fn endpoint(explicit: Option<&str>) -> Option<String> {
+    let named = |want: &str| {
+        let mut values: Vec<String> = std::env::vars()
+            .filter(|(name, _)| name.starts_with("AWS_") && name.to_ascii_lowercase() == want)
+            .map(|(_, value)| value)
+            .collect();
+        values.sort();
+        values
+    };
+    if let Some(s3) = named("aws_endpoint_url_s3").pop() {
+        return Some(s3);
+    }
+    if let Some(explicit) = explicit {
+        return Some(explicit.to_string());
+    }
+    let generic = [named("aws_endpoint_url"), named("aws_endpoint")].concat();
+    (!generic.is_empty()).then(|| generic.join(" "))
+}
+
 /// The bucket, with the credentials of the environment.
 pub fn open(
     bucket: &str,
@@ -94,6 +119,12 @@ pub async fn pass(cfg: &Config, store: &dyn ObjectStore) -> Result<()> {
     let Some(_no_command) = crate::admin::shared_lock(&cfg.data)? else {
         return Ok(());
     };
+    // Between two runs of a wipe that stopped, a file can be older than
+    // its object: the wipe changes the object first.
+    if crate::admin::wipe_pending(&cfg.data) {
+        eprintln!("archive: a wipe began and did not end; nothing is sent until it is run again");
+        return Ok(());
+    }
     let mut cursor = read_cursor(&cfg.data);
     let files = wal::list_parquet(&cfg.data)?;
     for (_, last, path) in &files {

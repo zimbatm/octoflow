@@ -2,14 +2,15 @@
 #
 # Posts a signed sample pull_request delivery to a receiver.
 # The payload carries numeric ids (org 222, repo 111, PR 7, sender 2), so
-# the dispatcher routes it to the repo, user and pr subjects.
+# it is on the routes of the organization, the repository, the user and
+# the pull request.
 #
 #   WEBHOOK_SECRET=change-me ./scripts/test-webhook.sh
 #   WEBHOOK_URL=https://events.example.org/webhook WEBHOOK_SECRET=... ./scripts/test-webhook.sh
 #
 set -euo pipefail
 
-WEBHOOK_URL="${WEBHOOK_URL:-http://localhost:8080/webhook}"
+WEBHOOK_URL="${WEBHOOK_URL:-http://127.0.0.1:8190/webhook}"
 if [ -z "${WEBHOOK_SECRET:-}" ]; then
     echo "WEBHOOK_SECRET is required: the receiver only accepts signed deliveries" >&2
     exit 1
@@ -43,7 +44,7 @@ echo "Sending test webhook to $WEBHOOK_URL"
 curl -sS -X POST "$WEBHOOK_URL" \
   -H "Content-Type: application/json" \
   -H "X-GitHub-Event: pull_request" \
-  -H "X-GitHub-Delivery: test-$(date +%s)" \
+  -H "X-GitHub-Delivery: test-$(date +%s%N)" \
   -H "X-GitHub-Hook-ID: 12345" \
   -H "X-Hub-Signature-256: sha256=$SIGNATURE" \
   --data-binary "$PAYLOAD" \

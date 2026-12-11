@@ -1,27 +1,25 @@
 # Wipe events
 
-`octoflow wipe` deletes selected events from the stream, fan-out copies
-included, and from the archive: the batch files and the daily files of
-`octoflow compact`. Use it when a delivery turns out to
-carry something that must not stay: a secret pasted in a comment, a
-security advisory, a payload from an event type the hook should not
-have sent.
+`octoflow-rs wipe` removes selected events from the packed files on the
+disk, from their objects in the bucket and from the daily files. Use it
+when a delivery carries something that must not stay: a secret pasted
+in a comment, a security advisory, a payload of an event type that the
+hook should not have sent.
 
-The command cannot recall what already left: SSE clients that streamed
-the event, consumers that acked it, and copies of the archive made
-before the wipe. Tell those downstream yourself.
+The command cannot take back what already left: a client that got the
+event from a stream or a feed, and a copy of a daily file that someone
+downloaded. Tell those yourself.
 
-## 1. Point it at the stream and the archive
+## 1. Use the settings of the units
 
-The command reads the NATS settings and, when `S3_BUCKET` is set, the
-s3 settings. On a NixOS host run it as root with the s3 unit's
-environment file sourced, so the archive is wiped in the same run;
-without `S3_BUCKET` it wipes the stream and says the archive was
-skipped.
-
-Give it the `S3_KEY_PREFIX` and the `S3_DAILY_PREFIX` of the s3 service
-and of the compaction, if they are not the defaults. With other values
-the command finds no files and has nothing to wipe.
+The command reads the data directory and the bucket: `OCTOFLOW_DATA_DIR`,
+`S3_BUCKET`, `S3_ENDPOINT`, `AWS_REGION`, `S3_KEY_PREFIX`,
+`S3_DAILY_PREFIX` and the S3 credentials. See
+[Command line](../reference/cli.md#tools). Give it the two prefixes of
+the units. With another packed prefix it puts the files that it wrote
+again under that prefix, and the objects of the units keep the events;
+with another daily prefix it finds no daily file, and the daily files of
+the units keep the events. It reports no error in either case.
 
 ## 2. Select the events
 
@@ -29,76 +27,100 @@ Every selector given must match. At least one is required.
 
 | Flag | Selects |
 |---|---|
-| `--id a,b` | delivery ids, the `X-GitHub-Delivery` header, shown as `id` in the SSE stream and in GitHub's "Recent Deliveries" |
+| `--id a,b` | delivery ids: the `X-GitHub-Delivery` header, the `id` of an event in a stream |
 | `--event a,b` | event types |
 | `--repo ID` | a repository, by numeric id |
 | `--org ID` | an organization, by numeric id |
-| `--user ID` | a user involved in the event: sender, author, assignee, reviewer, by numeric id |
-| `--pr N`, `--issue N` | a pull request or issue number; combine with `--repo`. `--pr` selects the events that name the pull request, not the CI events copied to its subject: select those with `--id`, or with `--event` and the days |
+| `--user ID` | every event that has the user in one of these places of its payload: the sender; the author, an assignee or a requested reviewer of the pull request or issue; the author of the comment or of the review; a member of the team, for a team event. This is more than the user route shows when the readers leave event types off that route (`DISPATCH_USER_SKIP_EVENTS`). A user that the payload names in another place, as the one that an `unassigned` event took off, is not found: select such an event with `--id` |
+| `--pr N`, `--issue N` | a pull request or an issue; combine with `--repo`. `--pr` takes the events of the pull request and the CI events that name it. A CI event that is on the route only by its head commit stays; select it with `--id` |
 | `--from DATE`, `--to DATE` | UTC days, inclusive, by `received_at`; `--to` needs `--from` |
 
 ## 3. Count first
 
-```bash
-octoflow wipe --repo 4542716 --pr 450123 --dry-run
+```console
+$ octoflow-rs wipe --repo 4542716 --pr 1234 --dry-run
 ```
 
-```
-wipe stream: scanned=38120 matched=14 events=2 deleted=0
-wipe archive: files=48 rows=38012 matched=2 rewritten=0 removed=0
-wipe daily: files=31 rows=4920311 matched=2 rewritten=0 removed=0
-```
-
-`matched` on the stream counts messages: a primary event and each of
-its copies. `events` is the number of distinct deliveries. Without
-`--from` the whole archive is read, which takes a while on a large
-bucket; with it only the days `--from` to `--to` plus one are read,
-because a file is named after its upload time and holds events received
-up to a day before.
-
-`wipe daily` counts the daily files. A daily file holds the events of
-its own day, so with `--from` only the files of `--from` to `--to` are
-read. `files=0` is correct when you never ran `octoflow compact`, and a
-wrong `S3_DAILY_PREFIX` otherwise.
+It prints how many events match in the packed files on the disk, and changes no event, no object and
+no pending wipe.
 
 ## 4. Wipe
 
-```bash
-octoflow wipe --repo 4542716 --pr 450123
+```console
+$ octoflow-rs wipe --repo 4542716 --pr 1234
 ```
 
-```
-wipe stream: scanned=38120 matched=14 events=2 deleted=14
-wipe archive: files=48 rows=38012 matched=2 rewritten=1 removed=0
-wipe daily: files=31 rows=4920311 matched=2 rewritten=1 removed=0
-```
+Run it again, with the same selector and the same settings, until it
+ends without an error. For each file, the object in the bucket changes
+first and the file on the disk after it, so a run that stops has changed
+nothing that a second run does not find again.
 
-The stream deletion is JetStream's secure delete: the server overwrites
-the message on disk. An archive file that held a selected event is
-written back without it, under the same key; a file left without rows
-is removed. Both happen in place, so if the bucket keeps versions, the
-old version still exists and has to be purged in the bucket.
+A wipe that began and did not end is pending. The command then refuses
+another wipe, and says which one to finish first; and the backup takes
+no file from the disk and sends none to the bucket until it is done:
+the second run needs the files, and a file that the wipe did not change
+yet would go over its object.
 
-A daily file that held a selected event is written back the same way,
-after the batch files and from its own rows. The command then reads it
-once more. If a selected event is still in it, the command fails with
-exit status 1 and names the file: a compaction that ran at the same
-time put the file back from batch files it read before the wipe. Run
-the wipe again. `rewritten` and `removed` count only the files that are
-clean. If the daily files are public, see
-[Publish a public dataset](publish-a-public-dataset.md#4-know-what-a-wipe-does)
-for the copies outside the bucket.
+A wipe is pending from its first change, and when it found more events
+at its end. A first run on a bucket that cannot be listed changes
+nothing and leaves nothing pending; a bucket that can be listed and
+refuses the first write does.
 
-The command stops at the first error and prints the counts so far;
-rerun it to continue, the already deleted events no longer match.
+The daily job also waits for a pending wipe: its unit fails until the
+wipe ended. The timer then writes yesterday in any case, and the six days before
+it when they have no file. One of those six that has a file already,
+from a `compact --day` on that day, is not written again: run
+`compact --day DATE` for it.
 
-## What stays
+If you cannot run a pending wipe again, remove `state/wipe.days` in the
+data directory with the units stopped. That gives up what the wipe did
+in part:
 
-- The stream remembers the delivery id for 24 hours, so a GitHub
-  "Redeliver" inside that window is refused as a duplicate. After it,
-  a redelivery stores the event again.
-- `octoflow restore` republishes whatever is still in the batch files. Wipe
-  the archive in the same run, or before a restore.
-- The journal holds no payloads; at `LOG_LEVEL=debug` it has the
-  delivery id, event type, repository and sender of every event.
-- Metrics count the event type and organization, nothing else.
+- the first line of the file names the wipe, and the other lines are
+  the days whose daily files can still have its events. Note them: the
+  file is the only record. When the packed files are wiped already, a
+  later run of the same wipe finds no event and does not go to those
+  daily files;
+- for one packed file, the object in the bucket can be wiped while the
+  file on the disk is not. The backup then puts the file over the
+  object again, if it had not sent that file before. Run the wipe
+  again later, for the disk and the bucket, to take the events out.
+
+## What a wipe does
+
+- A wiped row keeps its place and its time in the file and loses the
+  rest, so the sequences of the other events do not move. A client that
+  goes on after a wiped sequence misses nothing.
+- The readers see the new file and take the events out of their index.
+  No restart is necessary.
+- The events leave the daily file of each of their days: the command
+  reads that file from the bucket and writes it again without them. It
+  does not need the packed files of the day for that. A day with no
+  event left has no daily file.
+- A feed can show a wiped event for one more minute, from the cache of
+  nginx, and for a second minute when nginx asks again before the
+  readers saw the change.
+- An event that is still in the open log segment is not wiped. The
+  command says how many there are and ends with an error. Run it again
+  after the segment is packed: five minutes with the default settings,
+  longer when the packer has a backlog.
+- A selector that new deliveries match all the time, as `--repo` alone
+  for a busy repository, finds a new event at each end and stays
+  pending. Give it an end: `--to` with a day that is over, or `--id`.
+  If the wipe is pending already, stop the deliveries that match (the
+  hook in GitHub), wait until the log is packed, and run it again.
+- A wipe finds the events that are on the disk. For an event that only
+  the bucket still has, older than the retention, restore its days into
+  an empty directory and run the wipe on that directory. Restore from
+  the day **before** the day of the event:
+  [`restore --from`](restore-from-the-archive.md) takes the files by
+  the day of their first event, and the first events of a day are in a
+  file of the day before. Stop the daily timer of the host for that
+  time (`systemctl stop octoflow-rs-compact.timer`, and wait for a run
+  that is in progress): the wipe on the other directory and the daily
+  job of the host do not know of each other, and both write the daily
+  files. And run the same wipe on the host too: the restored directory
+  also has events that the host still has on its disk, and a wipe
+  changes only the directory that it runs on, and the bucket.
+- It does not touch the objects of another prefix, for example the
+  files of an archive that was [imported](import-an-archive.md).

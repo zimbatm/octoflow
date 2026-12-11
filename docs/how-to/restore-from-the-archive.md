@@ -1,77 +1,90 @@
-# Restore events from the archive
+# Restore a host from the bucket
 
-`octoflow restore` reads the Parquet files the s3 service wrote and
-publishes the events back into the stream, on their primary subjects
-and with their original ids. The dispatcher fans them out again as if
-they had just arrived. Use it after the stream was lost, or to feed a
-new consumer events older than the stream's seven days.
+`octoflow-rs restore` downloads the packed files of the bucket that the
+disk does not have. Use it for a host that lost its data directory, or
+for a new host that takes over.
 
-## 1. Point it at the archive and the stream
+What comes back is every event that the backup had sent: usually all
+but the last minutes before the loss, and less when the backup was
+behind. The readers then have the days of
+`retentionDays` again, or more if you ask for more.
 
-The command reads the same settings as the s3 service (`S3_BUCKET`,
-`S3_ENDPOINT`, `AWS_REGION`, credentials, `S3_KEY_PREFIX`) and the NATS
-settings. On a NixOS host, source the s3 unit's environment file; on a
-laptop, `.env` already has them.
+## 1. Begin with a directory that has no log
 
-## 2. Count first
+`restore` is for a directory that was lost: a new host, or a host after
+the loss of its disk. Stop the receiver, with its socket, before the
+first delivery reaches it:
 
-```bash
-octoflow restore --from 2026-10-01 --to 2026-10-14 --dry-run
+```console
+# systemctl stop octoflow-rs-ingest.socket octoflow-rs-ingest.service
 ```
 
-```
-restore: files=312 rows=48112 matched=48112 in_stream=0 published=0 duplicates=0
-```
+The command refuses a directory that has a log segment in `wal/`, also
+an empty one: the receiver must not write while the files arrive. A
+receiver that ran, even for a moment, leaves a segment. On a new host
+that has no event of its own, remove `wal/`, `state/clean`, `clean` and `state/first.sequence` after the
+stop. Without those marks the first start after the restore skips one
+million sequences, so it gives no sequence that a client saw from the
+host before, and the lowest sequence of the directory is that of the
+restored files. On a host
+that has events of its own, there is nothing to restore; do not remove
+its log.
 
-`--from` and `--to` are UTC dates, inclusive, matched against each
-event's `received_at`. The command also reads the day after `--to`,
-because a file is named after its upload time and holds events
-received before it.
+Deliveries of this time are lost, so do not wait long.
 
-## 3. Narrow it down, if you want
+## 2. Look first
 
-```bash
-octoflow restore --from 2026-10-01 --event pull_request,issues --repo 4542716
-octoflow restore --from 2026-10-01 --org 487568
-```
+Run the command with the settings of the units: `OCTOFLOW_DATA_DIR`,
+`S3_BUCKET`, `S3_ENDPOINT`, `AWS_REGION`, `S3_KEY_PREFIX` and the S3
+credentials. See [Command line](../reference/cli.md#tools) for a way to
+do that under systemd.
 
-## 4. Restore
-
-```bash
-octoflow restore --from 2026-10-01 --to 2026-10-14
-```
-
-```
-restore: files=312 rows=48112 matched=48112 in_stream=1204 published=46786 duplicates=122
+```console
+$ octoflow-rs restore --from 2026-11-10 --dry-run
 ```
 
-The command reads the oldest event the stream still holds and skips
-every archived event received at or after it, counted as `in_stream`:
-the stream keeps events for seven days but only remembers their ids for
-24 hours, so republishing them would store them twice. Events the
-stream dropped since are republished; events inside the 24 hour window
-are dropped by the stream and counted as `duplicates`. `--force` turns
-the skip off, for a stream that lost part of its range. A dry run does
-not connect to NATS and reports `in_stream=0`.
+`--from` takes only the files of that day and later. Without it, the
+command takes all that the bucket has under the prefix.
 
-Order within a file is preserved and files are read in name order, so
-events come back in the order they were archived. The command stops at
-the first error and prints the counts so far; rerun it to continue, the
-duplicate window takes care of what was already published.
+## 3. Restore
 
-## 5. Check the consumers
+```console
+$ octoflow-rs restore --from 2026-11-10
+```
 
-Durable consumers created with `DeliverNew` receive the restored events
-like any new ones. The s3 service receives them too and archives them
-again; the new files repeat the old ones. That is expected after a
-stream loss; for a reprocessing run, stop the s3 service first if you
-do not want the archive to grow.
+A run that stops is run again; it takes the files that are still
+missing.
 
-## What comes back
+The last line says how many files came. Do not start the units after
+`restore: 0 files`, as with a wrong prefix or a `--from` after the last
+day of the archive: on a directory with no file, the receiver begins
+at its first sequence again, which the lost directory gave already.
 
-Every field of the event, including `metadata` for public-ingest events.
-Fan-out copies are not archived; the dispatcher
-recreates them from the restored primary events.
+## 4. Start the units
 
-The command reads the batch files only. The daily files of
-`octoflow compact` are under another prefix and are never restored.
+```console
+# systemctl start octoflow-rs-ingest.socket octoflow-rs-ingest.service
+# systemctl restart octoflow-rs-serve
+```
+
+The receiver goes on after the last sequence of the files, with
+1,000,000 sequences left out, as after any stop that was not clean.
+
+A client that comes back with an id from before the loss goes on with
+the first event after it, when its id is in the range that the
+restored directory knows: not below the sequence in front of its first
+file, and less than
+1,000,000 above its last event. Any other id starts at the live end
+with `"reset": true`. That is so after a restore of only the newest
+days (`--from`), for a client that was further back, and when the lost
+part was more than 1,000,000 events. Tell the consumers of a host that
+was restored that their place can be lost.
+
+## Limits
+
+- The events since the last file that the backup had sent are lost:
+  the open log segment, and the files that waited for the upload.
+- `restore` reads the packed files of this system. For the daily files
+  of another archive, see [Import an older archive](import-an-archive.md).
+- The files of a day that a [wipe](wipe-events.md) changed come back as
+  the wipe left them.

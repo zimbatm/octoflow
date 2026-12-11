@@ -1,100 +1,73 @@
 # Metrics
 
-Prometheus text format on `METRICS_LISTEN_ADDR` at `/metrics`, with a
-liveness check at `/healthz`. One listener per process; in `octoflow
-all` every series is on it. Labels are bounded: event types, statuses,
-route kinds and sources, never ids, with one exception noted below.
+Each unit serves Prometheus metrics on its `METRICS_LISTEN_ADDR`, at
+`/metrics`, with `/healthz` beside it. The address is apart from the
+public routes. The receiver also has `/metrics` on the address of
+`/webhook`; do not send that path to it from the internet. The nginx of
+the module sends only `/webhook`. The [NixOS module](nixos-module.md) lists the addresses
+in `services.octoflow.metricsTargets`.
 
-## Webhook receiver
+Every process also has `process_resident_memory_bytes` and
+`process_cpu_seconds_total`.
 
-| Series | Labels | Meaning |
-|---|---|---|
-| `octoflow_webhook_requests_total` | `event_type`, `organization`, `status` | one per request; `event_type` is set only after the signature was verified |
-| `octoflow_webhook_request_duration_seconds` | `event_type` | histogram, request start to reply |
-| `octoflow_webhook_payload_size_bytes` | `event_type` | histogram |
-
-`status` values: `success`, `success_ping`, `invalid_signature`,
-`missing_headers`, `bad_content_type`, `method_not_allowed`,
-`too_large`, `read_error`, `org_not_allowed`, `invalid_payload`,
-`publish_error`. `organization` is the login from the payload, one
-series per organization that delivers.
-
-## Publishing
+## Receiver
 
 | Series | Labels | Meaning |
 |---|---|---|
-| `octoflow_nats_published_events_total` | `stream`, `event_type`, `status` | JetStream publishes from any service |
-| `octoflow_nats_publish_duration_seconds` | `stream` | histogram, until the ack |
+| `octoflow_webhook_requests_total` | `status`, `event_type`, `organization` | requests to `/webhook`, by outcome |
+| `octoflow_webhook_request_duration_seconds` | `event_type` | histogram: from the request to the answer |
+| `octoflow_webhook_payload_size_bytes` | `event_type` | histogram: size of the bodies of the deliveries that were stored |
+| `octoflow_wal_next_sequence` | | the sequence that the next event gets |
+| `octoflow_pack_files_total` | | packed files written |
+| `octoflow_pack_failures_total` | | segments that could not be packed; the segment stays |
 
-`status`: `success`, `publish_error`, `ack_error`, `timeout`,
-`marshal_error`. `stream` is always `events`.
+`status` is one of:
 
-## Dispatcher
+| Status | HTTP | Meaning |
+|---|---|---|
+| `success` | 200 | stored |
+| `duplicate` | 200 | a delivery id that is stored already |
+| `success_ping` | 200 | the `ping` that GitHub sends for a new hook; not stored |
+| `invalid_signature` | 401 | no signature, or a wrong one |
+| `missing_headers`, `bad_content_type` | 400 | not a delivery of GitHub |
+| `org_not_allowed` | 403 | not in `WEBHOOK_ALLOWED_ORGS` |
+| `too_large` | 413 | a body that says that it is above 25 MB |
+| `invalid_payload`, `read_error` | 400 | a body that is not JSON; a body that was cut off, or that is above 25 MB and did not say so |
+| `store_error` | 503 | the delivery could not be written; a full disk |
+
+`too_large`, `invalid_payload`, `read_error` and `store_error` lose an
+event. `/status` counts those four as refused.
+
+## Reader
 
 | Series | Labels | Meaning |
 |---|---|---|
-| `octoflow_dispatched_events_total` | `status` | `ok`, `error` (nak, redelivered), `undecodable` (terminated) |
-| `octoflow_dispatch_ci_events_total` | `event_type`, `link` | dispatched `check_run`, `check_suite`, `workflow_run`, `workflow_job` and `status` events. `link` says where the pull request came from: `payload` (the `pull_requests` list), `map` (the head commit in `octoflow_heads`), `none` (no pr copy) |
+| `octoflow_sse_clients` | | open streams |
+| `octoflow_sse_events_sent_total` | `route` | events sent, replay and live: `all`, `org`, `repo`, `user`, `pr`, `issue`, `type` |
+| `octoflow_sse_replay_failures_total` | | replays that ended because a stored event could not be read |
+| `octoflow_feed_requests_total` | `route`, `result` | requests for an [Atom feed](feeds.md): `built`, `unchanged` or `not_modified` (both a 304), `busy` (a 503) or `error` |
+| `octoflow_stream_messages` | | events in the index |
+| `octoflow_stream_first_event_timestamp_seconds`, `octoflow_stream_last_event_timestamp_seconds` | | time of the oldest and of the newest event |
+| `octoflow_store_files`, `octoflow_store_segments` | | packed files and log segments that the reader has open |
 
-`none` is normal for CI on a branch without a pull request. A share of
-`map` that falls to zero while pull requests are open means the bucket
-`octoflow_heads` does not answer; the dispatcher logs a warning then.
-
-## S3 service
-
-| Series | Labels | Meaning |
-|---|---|---|
-| `octoflow_s3_batches_written_total` | `status` | `success` or `upload_error` |
-| `octoflow_s3_events_per_batch` | | histogram |
-| `octoflow_s3_batch_size_bytes` | | histogram of payload bytes per batch |
-| `octoflow_s3_write_duration_seconds` | | histogram, encode plus upload |
-
-## SSE server
-
-| Series | Labels | Meaning |
-|---|---|---|
-| `octoflow_sse_clients` | | open connections |
-| `octoflow_sse_events_sent_total` | `route` | `all`, `org`, `repo`, `user`, `pr`, `issue`, `type` |
-| `octoflow_feed_requests_total` | `route`, `result` | only `octoflow-rs serve`: requests for an [Atom feed](feeds.md). `result` is `built`, `unchanged` or `not_modified` (both a 304), `busy` (a 503: too many feeds at a time) or `error` |
-
-## public-ingest
-
-| Series | Labels | Meaning |
-|---|---|---|
-| `octoflow_public_ingest_polls_total` | `status` | `ok`, `not_modified`, `rate_limited`, `error` |
-| `octoflow_public_ingest_events_total` | `source` | `events-api`, `gharchive` |
-
-## Stream
-
-Refreshed every 30 seconds by any process with a NATS connection and a
-metrics listener.
-
-| Series | Labels | Meaning |
-|---|---|---|
-| `octoflow_stream_messages` | | messages in the stream, primary and copies |
-| `octoflow_stream_bytes` | | bytes stored |
-| `octoflow_stream_consumers` | | consumers, SSE connections included |
-| `octoflow_stream_first_event_timestamp_seconds` | | store time of the oldest message left, so the replay depth |
-| `octoflow_stream_last_event_timestamp_seconds` | | store time of the newest message; its age says how long no event came in |
-| `octoflow_consumer_pending` | `consumer` | messages not yet delivered to `event-dispatcher` or `s3-worker`; a growing value is a backlog |
-| `octoflow_consumer_ack_pending` | `consumer` | delivered and not yet acked; `s3-worker` holds a batch here until it is uploaded |
-
-SSE consumers are not in the `consumer` series: they come and go.
-
-The Go runtime and process collectors of the Prometheus client are
-exposed as well.
-
-## NATS server
-
-Not from octoflow: the NixOS module runs `prometheus-nats-exporter` on
-`metricsListen.nats` (127.0.0.1:9185) against the server's monitoring
-port. The series that matter, all labelled `server_id`:
+## Backup
 
 | Series | Meaning |
 |---|---|
-| `gnatsd_varz_connections` | open client connections, one per octoflow unit |
-| `gnatsd_varz_slow_consumers` | clients the server disconnected because they could not keep up |
-| `gnatsd_varz_mem`, `gnatsd_varz_cpu` | resident memory and CPU percent of nats-server |
-| `gnatsd_varz_in_msgs`, `gnatsd_varz_out_msgs` | messages in and out, counters |
-| `jetstream_server_total_message_bytes` | bytes JetStream stores, against `jetstream_server_max_storage` |
-| `jetstream_stream_total_messages` | per stream, labelled `stream_name` |
+| `octoflow_archive_files_uploaded_total`, `octoflow_archive_bytes_uploaded_total` | uploads |
+| `octoflow_archive_failures_total` | failed passes; the series is not there before the first one |
+| `octoflow_archive_files_waiting` | packed files that are not in the bucket yet |
+| `octoflow_archive_cursor_sequence` | the last sequence that is in the bucket |
+| `octoflow_archive_files_removed_total` | files that the retention took from the disk |
+
+## What to alert on
+
+| Condition | Meaning |
+|---|---|
+| `time() - octoflow_stream_last_event_timestamp_seconds` above some minutes | no event arrives, or the readers do not follow |
+| an increase of `octoflow_webhook_requests_total{status="store_error"}` | deliveries are lost |
+| `octoflow_archive_files_waiting` above 12 for 30 minutes | the backup is an hour behind |
+| `octoflow_sse_clients` near 1,000 | a reader is full |
+
+A delivery that never reaches the receiver is in no metric of Octoflow:
+count the answers of nginx to `/webhook` that are not 200.

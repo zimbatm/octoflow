@@ -1,39 +1,36 @@
 { pkgs, inputs }:
 pkgs.mkShell {
-  # Add build dependencies
   packages = [
-    pkgs.go
-    pkgs.golangci-lint
-    pkgs.gopls
+    pkgs.cargo
+    pkgs.rustc
+    pkgs.clippy
+    pkgs.rustfmt
+    pkgs.rust-analyzer
+    pkgs.pkg-config
     pkgs.nixfmt
 
-    pkgs.natscli
-    pkgs.nats-server
+    # to run the units by hand: Procfile
     pkgs.hivemind
     pkgs.rustfs
+    pkgs.openssl
+    pkgs.curl
+    pkgs.jq
+    pkgs.duckdb
+    # a public address for a local receiver
     pkgs.cloudflared
   ];
 
-  # Add environment variables
-  env = { };
+  # aws-lc-sys and zstd-sys link the system libraries
+  buildInputs = [
+    pkgs.aws-lc
+    pkgs.zstd
+  ];
 
-  # Load custom bash code
   shellHook = ''
-    echo "GitHub Organization Events System Development Shell"
-    echo ""
-    echo "Available commands:"
-    echo "  make run                - Run all services with hivemind"
-    echo "  make build              - Build all binaries"
-    echo "  make test               - Run tests"
-    echo "  make fmt                - Format code with go fmt"
-    echo "  make lint               - Run golangci-lint"
-    echo ""
-
-    # Load .env file if it exists
+    # .env has the settings of the local units; see .env.example
     if [ -f .env ]; then
-      echo "Loading environment from .env file..."
       set -a
-      source .env
+      . ./.env
       set +a
     fi
   '';
