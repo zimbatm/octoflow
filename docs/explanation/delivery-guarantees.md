@@ -19,7 +19,7 @@ to refuse nothing.
 | The host is down | every delivery of that time is lost |
 | The disk is full | the receiver answers 503 (`store_error`), and the delivery is lost |
 | The sender ends its request early | the delivery never reaches the receiver. nginx logs a 499, a 400 or a 408 |
-| A record of a segment is damaged on the disk | that record and those after it in the segment are lost; the packer keeps the segment as `*.damaged` |
+| A record of a segment is damaged on the disk | that record and those after it in the segment are not served and not packed; the packer keeps the segment as `*.damaged`, and goes on with the next one |
 
 A person with admin rights on the webhook can send a lost delivery
 again from the settings page of the hook. Octoflow takes it as any

@@ -334,7 +334,12 @@ impl Ingest {
             known.add(delivery);
         }
         drop(known);
-        if appended.is_ok() && wal.size >= self.cfg.rotate_bytes {
+        // by the count too: after a damaged segment, the next start puts
+        // the sequence above its name plus the jump, so a segment has
+        // less than that many records
+        if appended.is_ok()
+            && (wal.size >= self.cfg.rotate_bytes || wal.count >= wal::UNCLEAN_JUMP / 2)
+        {
             if let Err(e) = wal.rotate() {
                 eprintln!("ingest: rotate: {e:#}");
             }
