@@ -65,7 +65,8 @@ yet would go over its object.
 A wipe is pending from its first change, and when it found more events
 at its end. A first run on a bucket that cannot be listed changes
 nothing and leaves nothing pending; a bucket that can be listed and
-refuses the first write does.
+refuses the first write does. So does a wipe with `--daily-day`: it
+notes its days before it reads the first daily file.
 
 The daily job also waits for a pending wipe: its unit fails until the
 wipe ended. The timer then writes yesterday in any case, and the six days before

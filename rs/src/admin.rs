@@ -72,8 +72,10 @@ fn daily_key(daily: &str, day: NaiveDate) -> Key {
 /// file: a timer that missed some days catches up.
 async fn days_to_compact(store: &dyn ObjectStore, daily: &str) -> Result<Vec<NaiveDate>> {
     let mut days = Vec::new();
+    // one look at the clock: a run over midnight would leave a day out
+    let today = chrono::Utc::now().date_naive();
     for back in (2..=7).rev() {
-        let day = chrono::Utc::now().date_naive() - chrono::Days::new(back);
+        let day = today - chrono::Days::new(back);
         let key = daily_key(daily, day);
         match store.head(&key).await {
             Ok(_) => {}
@@ -82,7 +84,7 @@ async fn days_to_compact(store: &dyn ObjectStore, daily: &str) -> Result<Vec<Nai
             Err(e) => return Err(e).with_context(|| format!("look for {key}")),
         }
     }
-    days.push(yesterday());
+    days.push(today - chrono::Days::new(1));
     Ok(days)
 }
 
