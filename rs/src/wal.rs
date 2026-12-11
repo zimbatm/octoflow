@@ -41,6 +41,20 @@ pub fn parquet_name(first: u64, last: u64) -> String {
     format!("{first:020}-{last:020}.parquet")
 }
 
+/// The first sequence of every segment that the packer put aside.
+pub fn list_damaged(data: &Path) -> Result<Vec<u64>> {
+    let mut out = Vec::new();
+    for entry in fs::read_dir(wal_dir(data))? {
+        let name = entry?.file_name();
+        let first: Option<u64> = name
+            .to_str()
+            .and_then(|n| n.strip_suffix(".damaged"))
+            .and_then(|stem| stem.parse().ok());
+        out.extend(first);
+    }
+    Ok(out)
+}
+
 /// (first sequence, path) of every segment, oldest first.
 pub fn list_segments(data: &Path) -> Result<Vec<(u64, PathBuf)>> {
     let mut out = Vec::new();
@@ -177,12 +191,25 @@ pub fn read_record(file: &File, offset: u64) -> Result<Option<(Event, u64)>> {
     Ok(Some((decode(&body)?, offset + 8 + len as u64)))
 }
 
+/// A file with the name of a segment and without its first bytes. Not
+/// an error of the disk: a second read gives the same.
+#[derive(Debug)]
+pub struct NotASegment(pub PathBuf);
+
+impl std::fmt::Display for NotASegment {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} is not a segment", self.0.display())
+    }
+}
+
+impl std::error::Error for NotASegment {}
+
 pub fn open_segment(path: &Path) -> Result<File> {
     let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
     let mut magic = [0u8; 8];
     // a segment shorter than its header is one the writer just created
     if read_full(&file, &mut magic, 0)? == 8 && &magic[0..4] != MAGIC {
-        bail!("{} is not a segment", path.display());
+        return Err(NotASegment(path.to_path_buf()).into());
     }
     Ok(file)
 }
@@ -216,19 +243,37 @@ impl SegmentReader {
 pub struct Segment {
     pub events: Vec<Event>,
     pub damage: Option<String>,
+    /// Bytes after the last whole record. In the open segment that is a
+    /// record in flight. In a closed one it is the record that a stop
+    /// cut, or a wrong length in front of good records.
+    pub rest: u64,
 }
 
 pub fn read_segment(path: &Path) -> Result<Segment> {
-    let mut r = SegmentReader::open(path)?;
+    let mut r = match SegmentReader::open(path) {
+        Ok(r) => r,
+        // as a segment with a wrong first record: the start of the
+        // receiver must not stop at it, and the packer puts it away
+        Err(e) if e.is::<NotASegment>() => {
+            return Ok(Segment {
+                events: Vec::new(),
+                damage: Some(format!("{e:#}")),
+                rest: 0,
+            })
+        }
+        Err(e) => return Err(e),
+    };
     let mut events = Vec::new();
     loop {
         match r.next() {
             Ok(Some((_, e))) => events.push(e),
             Ok(None) => {
+                let rest = r.file.metadata()?.len().saturating_sub(r.offset);
                 return Ok(Segment {
                     events,
                     damage: None,
-                })
+                    rest,
+                });
             }
             // the disk could not read: that says nothing about the record
             Err(e) if e.chain().any(|cause| cause.is::<std::io::Error>()) => return Err(e),
@@ -236,6 +281,7 @@ pub fn read_segment(path: &Path) -> Result<Segment> {
                 return Ok(Segment {
                     events,
                     damage: Some(format!("{e:#}")),
+                    rest: 0,
                 })
             }
         }
@@ -309,7 +355,8 @@ impl Writer {
             File::open(data)?.sync_all()?;
         }
         let mut clean = fs::remove_file(clean_marker(data)).is_ok() | old_place;
-        let fresh = files.is_empty() && segments.is_empty();
+        let aside = list_damaged(data)?;
+        let fresh = files.is_empty() && segments.is_empty() && aside.is_empty();
         // The mark is gone for good before the first delivery: if it came
         // back after a power loss, the start would trust it and give the
         // sequences of lost records to other events. Once per start, not
@@ -328,32 +375,65 @@ impl Writer {
             .and_then(|ids| ids.last().map(|row| row.1))
             .unwrap_or(0);
         let mut closed = Vec::new();
+        let newest = segments.last().map(|s| s.0);
         for (first, path) in segments {
             // the name of a segment is a promise too: an empty one after
             // a jump has no record that says where the sequence is
             next_seq = next_seq.max(first);
+            let segment = match read_segment(&path) {
+                Ok(segment) => segment,
+                // The disk cannot read it, and its packed file is there:
+                // the start does not stop for a copy that is not needed.
+                Err(e) if files.iter().any(|f| f.0 == first) => {
+                    eprintln!("wal: {e:#}; its packed file is there, the segment is put aside");
+                    fs::rename(&path, path.with_extension("damaged"))?;
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            // every segment here is closed: bytes after its last whole
+            // record are a cut record or a wrong length
+            let damaged = segment.damage.is_some() || segment.rest > 0;
+            // After the bytes of the newest segment, no name says where
+            // the sequence was. An older one has a segment after it.
+            if segment.damage.is_some() || (segment.rest > 0 && Some(first) == newest) {
+                clean = false;
+            }
+            // the writer makes a segment with its whole start: a shorter
+            // file lost bytes, and its records with them
+            if fs::metadata(&path)?.len() < HEADER {
+                clean = false;
+            }
+            if let Some(e) = segment.events.last() {
+                next_seq = next_seq.max(e.seq + 1);
+                last_ts = last_ts.max(e.received_at_ms);
+            }
             // a crash between the rename of the packed file and the removal
             // of its segment leaves both. Only the file of this segment
             // proves that: a later file says nothing about an earlier one.
             if files.iter().any(|f| f.0 == first) {
                 // the name of that file can be from just before the crash
                 File::open(parquet_dir(data))?.sync_all()?;
-                fs::remove_file(&path)?;
+                if damaged {
+                    // the file has the start, and the packer was to put
+                    // the rest away
+                    fs::rename(&path, path.with_extension("damaged"))?;
+                } else {
+                    fs::remove_file(&path)?;
+                }
                 continue;
             }
-            let segment = read_segment(&path)?;
-            if segment.damage.is_some() {
-                clean = false;
+            if segment.events.is_empty() && !damaged {
+                fs::remove_file(&path)?;
+            } else {
+                closed.push(path);
             }
-            match segment.events.last() {
-                Some(e) => {
-                    next_seq = next_seq.max(e.seq + 1);
-                    last_ts = last_ts.max(e.received_at_ms);
-                    closed.push(path);
-                }
-                None if segment.damage.is_some() => closed.push(path),
-                None => fs::remove_file(&path)?,
-            }
+        }
+        // A segment that was put aside had sequences that no file has
+        // now. Its name says where they began, and a segment has far
+        // less than this many records.
+        for first in aside {
+            next_seq = next_seq.max(first + UNCLEAN_JUMP);
         }
         if !clean && !fresh {
             next_seq += UNCLEAN_JUMP;
@@ -535,6 +615,112 @@ mod tests {
         w.append(sample(2)).unwrap();
         let events = read_segment(&w.path).unwrap().events;
         assert_eq!(events[1].received_at_ms, events[0].received_at_ms);
+    }
+
+    #[test]
+    fn a_wrong_length_keeps_the_rest_of_a_closed_segment() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut w = Writer::open(dir.path()).unwrap();
+        let mut offsets = Vec::new();
+        for n in 0..10 {
+            offsets.push(w.size);
+            w.append(sample(n)).unwrap();
+        }
+        w.close().unwrap();
+        let path = w.path.clone();
+        let size = w.size;
+        drop(w);
+        // a length below the limit that goes past the end of the file:
+        // it reads as a record that is not whole yet
+        let file = OpenOptions::new().write(true).open(&path).unwrap();
+        file.write_all_at(&(size as u32).to_le_bytes(), offsets[4])
+            .unwrap();
+        let packed = crate::pack::pack_segment(dir.path(), &path)
+            .unwrap()
+            .unwrap();
+        assert_eq!(crate::pack::read_ids(&packed).unwrap().len(), 4);
+        // the six records after it are in no packed file: the segment stays
+        assert!(!path.exists());
+        let kept = path.with_extension("damaged");
+        assert_eq!(fs::metadata(kept).unwrap().len(), size);
+    }
+
+    #[test]
+    fn a_file_that_is_no_segment_stops_neither_the_packer_nor_the_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut w = Writer::open(dir.path()).unwrap();
+        for n in 0..3 {
+            w.append(sample(n)).unwrap();
+        }
+        w.close().unwrap();
+        let path = w.path.clone();
+        drop(w);
+        let file = OpenOptions::new().write(true).open(&path).unwrap();
+        file.write_all_at(b"XXXX", 0).unwrap();
+        assert!(read_segment(&path).unwrap().damage.is_some());
+        // the receiver starts, and gives the segment to the packer
+        let w = Writer::open(dir.path()).unwrap();
+        assert_eq!(w.closed.len(), 1);
+        assert_eq!(w.closed[0], path);
+        drop(w);
+        assert!(crate::pack::pack_segment(dir.path(), &path)
+            .unwrap()
+            .is_none());
+        assert!(!path.exists());
+        assert!(path.with_extension("damaged").exists());
+        // with only that file left, the next start is not a new directory
+        for (_, rest) in list_segments(dir.path()).unwrap() {
+            fs::remove_file(rest).unwrap();
+        }
+        let w = Writer::open(dir.path()).unwrap();
+        assert!(w.next_seq > UNCLEAN_JUMP, "{}", w.next_seq);
+    }
+
+    #[test]
+    fn a_start_keeps_a_segment_whose_first_length_is_wrong() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut w = Writer::open(dir.path()).unwrap();
+        for n in 0..5 {
+            w.append(sample(n)).unwrap();
+        }
+        w.close().unwrap();
+        let (path, size, after) = (w.path.clone(), w.size, w.next_seq);
+        drop(w);
+        let file = OpenOptions::new().write(true).open(&path).unwrap();
+        file.write_all_at(&(size as u32).to_le_bytes(), HEADER)
+            .unwrap();
+        // no record can be read, and the bytes are there
+        let w = Writer::open(dir.path()).unwrap();
+        assert!(path.exists());
+        assert_eq!(w.closed.len(), 1);
+        assert!(w.next_seq >= after + UNCLEAN_JUMP - 5, "{}", w.next_seq);
+    }
+
+    #[test]
+    fn a_start_keeps_the_rest_of_a_segment_that_was_packed_in_part() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut w = Writer::open(dir.path()).unwrap();
+        let mut offsets = Vec::new();
+        for n in 0..10 {
+            offsets.push(w.size);
+            w.append(sample(n)).unwrap();
+        }
+        w.close().unwrap();
+        let path = w.path.clone();
+        drop(w);
+        let file = OpenOptions::new().write(true).open(&path).unwrap();
+        file.write_all_at(b"XXXX", offsets[4] + 40).unwrap();
+        // the packer gave the file its name and stopped before the rename
+        // of the segment
+        let copy = dir.path().join("copy");
+        fs::copy(&path, &copy).unwrap();
+        crate::pack::pack_segment(dir.path(), &path).unwrap();
+        fs::remove_file(path.with_extension("damaged")).unwrap();
+        fs::rename(&copy, &path).unwrap();
+        let w = Writer::open(dir.path()).unwrap();
+        assert!(w.closed.is_empty());
+        assert!(!path.exists());
+        assert!(path.with_extension("damaged").exists());
     }
 
     #[test]

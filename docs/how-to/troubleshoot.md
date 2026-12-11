@@ -58,7 +58,7 @@ one packet of it was lost on the way and sent again.
 |---|---|
 | `WEBHOOK_SECRET is not set` | give it the secret; `WEBHOOK_ALLOW_UNSIGNED=true` is for tests only |
 | an error about the data directory | `OCTOFLOW_DATA_DIR` is not set, or the unit may not write it |
-| a segment kept as `*.damaged` | a record of a log segment was damaged on the disk. The events before it are packed; the file stays for a look |
+| a segment kept as `*.damaged` | a log segment has a record that is wrong, bytes after its last whole record, or a wrong start. The events before that place are packed; the file stays in `wal/` for a look, and nothing reads it. After a stop that was not clean, one such file with the record that the stop cut is normal |
 
 After a stop that was not clean, the receiver leaves 1,000,000 sequences
 unused. That is as it must be; see

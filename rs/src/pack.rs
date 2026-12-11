@@ -194,8 +194,23 @@ pub fn write_file(dir: &Path, events: &[Event]) -> Result<PathBuf> {
 /// before the segment goes. A segment with a damaged record is kept
 /// under another name: its readable start is packed, and the rest may
 /// still be worth a look.
+///
+/// So is a segment with bytes after its last whole record. That is the
+/// record that a stop cut, or a wrong length in front of good records:
+/// the two look the same, so the bytes stay.
 pub fn pack_segment(data: &Path, segment: &Path) -> Result<Option<PathBuf>> {
-    let mut reader = wal::SegmentReader::open(segment)?;
+    let mut reader = match wal::SegmentReader::open(segment) {
+        Ok(reader) => reader,
+        // a second try would find the same, and the segments after
+        // this one wait behind it
+        Err(e) if e.is::<wal::NotASegment>() => {
+            let kept = segment.with_extension("damaged");
+            fs::rename(segment, &kept)?;
+            eprintln!("pack: {e:#}; kept as {}", kept.display());
+            return Ok(None);
+        }
+        Err(e) => return Err(e),
+    };
     let mut writer = FileWriter::create(&wal::parquet_dir(data))?;
     let mut part: Vec<Event> = Vec::new();
     let (mut bytes, mut packed) = (0, 0);
@@ -219,6 +234,16 @@ pub fn pack_segment(data: &Path, segment: &Path) -> Result<Option<PathBuf>> {
             Err(e) => break Some(format!("{e:#}")),
         }
     };
+    let size = reader.file.metadata()?.len();
+    let damage = damage.or_else(|| {
+        (reader.offset < size).then(|| {
+            format!(
+                "{} bytes after the last whole record at offset {}",
+                size - reader.offset,
+                reader.offset
+            )
+        })
+    });
     writer.write(&part)?;
     packed += part.len();
     let out = match writer.finish_unnamed()? {
@@ -243,7 +268,7 @@ pub fn pack_segment(data: &Path, segment: &Path) -> Result<Option<PathBuf>> {
             let kept = segment.with_extension("damaged");
             fs::rename(segment, &kept)?;
             eprintln!(
-                "pack: {why} in {}; {packed} records before it are packed, the rest is lost",
+                "pack: {why} in {}; {packed} records before it are packed, and the file is kept",
                 kept.display()
             );
         }
