@@ -31,9 +31,10 @@ Every selector given must match. At least one is required.
 | `--event a,b` | event types |
 | `--repo ID` | a repository, by numeric id |
 | `--org ID` | an organization, by numeric id |
-| `--user ID` | every event that has the user in one of these places of its payload: the sender; the author, an assignee or a requested reviewer of the pull request or issue; the author of the comment or of the review; a member of the team, for a team event. This is more than the user route shows when the readers leave event types off that route (`DISPATCH_USER_SKIP_EVENTS`). A user that the payload names in another place, as the one that an `unassigned` event took off, is not found: select such an event with `--id` |
-| `--pr N`, `--issue N` | a pull request or an issue; combine with `--repo`. `--pr` takes the events of the pull request and the CI events that name it. A CI event that is on the route only by its head commit stays; select it with `--id` |
+| `--user ID` | every event that names the account in any place of its payload: an object with a `login` and that `id`. That is the sender, an author, an assignee, a reviewer, a member of a team, and also the owner of the repository. This is more than the user route shows. Count with `--dry-run` first |
+| `--pr N`, `--issue N` | a pull request or an issue; combine with `--repo`. `--issue` takes the events of the issue, its comments, and the events on its relations to other issues (dependencies, sub-issues). `--pr` takes the events of the pull request, the comments in its conversation, its review threads and the CI events that name it. A CI event that is on the route only by its head commit stays; select it with `--id` |
 | `--from DATE`, `--to DATE` | UTC days, inclusive, by `received_at`; `--to` needs `--from` |
+| `--daily-day DATE,DATE` | no selector: days whose daily file the wipe searches in any case. See "After a lost disk" |
 
 ## 3. Count first
 
@@ -64,7 +65,8 @@ yet would go over its object.
 A wipe is pending from its first change, and when it found more events
 at its end. A first run on a bucket that cannot be listed changes
 nothing and leaves nothing pending; a bucket that can be listed and
-refuses the first write does.
+refuses the first write does. So does a wipe with `--daily-day`: it
+notes its days before it reads the first daily file.
 
 The daily job also waits for a pending wipe: its unit fails until the
 wipe ended. The timer then writes yesterday in any case, and the six days before
@@ -80,11 +82,24 @@ in part:
   the days whose daily files can still have its events. Note them: the
   file is the only record. When the packed files are wiped already, a
   later run of the same wipe finds no event and does not go to those
-  daily files;
+  daily files by itself: give it the days with `--daily-day`;
 - for one packed file, the object in the bucket can be wiped while the
   file on the disk is not. The backup then puts the file over the
   object again, if it had not sent that file before. Run the wipe
   again later, for the disk and the bucket, to take the events out.
+
+## After a lost disk
+
+A wipe goes to the daily file of each day where it found an event in
+the packed files. After a restore, a daily file can have an event that
+no packed file has: the daily job wrote it, and the disk was lost
+before the backup sent its packed file. Name the days of such an event
+with `--daily-day`, and the wipe searches their daily files with the
+same selector:
+
+```console
+$ octoflow-rs wipe --id 5f0c... --daily-day 2026-12-03
+```
 
 ## What a wipe does
 
@@ -111,15 +126,20 @@ in part:
   hook in GitHub), wait until the log is packed, and run it again.
 - A wipe finds the events that are on the disk. For an event that only
   the bucket still has, older than the retention, restore its days into
-  an empty directory and run the wipe on that directory. Restore from
-  the day **before** the day of the event:
+  an empty directory and run the wipe on that directory. Restore with no
+  `--from` to be sure. To restore less, begin at the day **before**
+  the day of the event:
   [`restore --from`](restore-from-the-archive.md) takes the files by
   the day of their first event, and the first events of a day are in a
-  file of the day before. Stop the daily timer of the host for that
-  time (`systemctl stop octoflow-rs-compact.timer`, and wait for a run
-  that is in progress): the wipe on the other directory and the daily
-  job of the host do not know of each other, and both write the daily
-  files. And run the same wipe on the host too: the restored directory
+  file of the day before. That is enough for events that the receiver
+  packed with the default settings. A file of an import, or of a
+  receiver that packs less often (`OCTOFLOW_ROTATE_SECS`), can begin
+  days before its last event. Stop the daily timer and the backup of the host for that
+  time (`systemctl stop octoflow-rs-compact.timer octoflow-rs-archive`,
+  and wait for a daily run that is in progress): the wipe on the other
+  directory does not know of them. The daily job writes the daily
+  files too, and the backup can send a file of the host over an object
+  that the wipe changed. Start them again after both wipes. And run the same wipe on the host too: the restored directory
   also has events that the host still has on its disk, and a wipe
   changes only the directory that it runs on, and the bucket.
 - It does not touch the objects of another prefix, for example the

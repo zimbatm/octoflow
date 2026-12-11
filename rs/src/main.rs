@@ -158,7 +158,7 @@ enum Command {
         )]
         secret: String,
         /// Deliveries in a second; without it, as fast as the receiver answers
-        #[arg(long)]
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
         rate: Option<u32>,
         files: Vec<PathBuf>,
     },
@@ -244,6 +244,10 @@ enum Command {
         /// The day of --from when not set
         #[arg(long, value_parser = date, requires = "from")]
         to: Option<chrono::NaiveDate>,
+        /// Days whose daily file is searched also when no packed file
+        /// has a match, separated by commas
+        #[arg(long, value_parser = date, value_delimiter = ',')]
+        daily_day: Vec<chrono::NaiveDate>,
         #[arg(long)]
         dry_run: bool,
     },
@@ -575,13 +579,19 @@ fn main() -> Result<()> {
             let store = bucket.open()?;
             let daily = bucket.daily()?;
             let runtime = runtime()?;
-            let days: Vec<chrono::NaiveDate> = match (day, from) {
-                (Some(day), _) => vec![day],
-                (None, Some(from)) => from.iter_days().take_while(|d| *d <= last).collect(),
-                // the timer: also the days that it missed
-                (None, None) => runtime.block_on(admin::days_to_compact(&store, &daily)),
+            let days: Option<Vec<chrono::NaiveDate>> = match (day, from) {
+                (Some(day), _) => Some(vec![day]),
+                (None, Some(from)) => Some(from.iter_days().take_while(|d| *d <= last).collect()),
+                // the timer: yesterday, and the days that it missed
+                (None, None) => None,
             };
-            runtime.block_on(admin::compact(&data_dir, &store, &daily, &days, dry_run))
+            runtime.block_on(admin::compact(
+                &data_dir,
+                &store,
+                &daily,
+                days.as_deref(),
+                dry_run,
+            ))
         }
         Command::Import {
             data_dir,
@@ -629,6 +639,7 @@ fn main() -> Result<()> {
             issue,
             from,
             to,
+            daily_day,
             dry_run,
         } => {
             let selector = admin::Selector {
@@ -641,6 +652,7 @@ fn main() -> Result<()> {
                 issue,
                 from,
                 to,
+                daily_days: daily_day,
             };
             // without a bucket only the disk is wiped
             let store = bucket.bucket.is_some().then(|| bucket.open()).transpose()?;

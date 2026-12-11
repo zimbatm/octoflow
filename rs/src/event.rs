@@ -158,7 +158,9 @@ pub fn extract(event: &str, payload: &[u8]) -> Result<Fields> {
             .get("base")
             .and_then(|b| b.get("repo"))
             .and_then(|r| r.get("id")));
-        let n = pr.get("number").map(number).unwrap_or(0) as u32;
+        // a number that is too large is no pull request, and not one
+        // with the low bits of that number
+        let n = u32::try_from(pr.get("number").map(number).unwrap_or(0)).unwrap_or(0);
         if n > 0
             && (base.is_empty() || base == f.repository_id)
             && f.prs.len() < 16

@@ -55,8 +55,8 @@ $ octoflow-rs restore --from 2026-11-10
 A run that stops is run again; it takes the files that are still
 missing.
 
-The last line says how many files came. Do not start the units after
-`restore: 0 files`, as with a wrong prefix or a `--from` after the last
+The last line says how many files came and how many were there
+already. Do not start the units when both are 0, as with a wrong prefix or a `--from` after the last
 day of the archive: on a directory with no file, the receiver begins
 at its first sequence again, which the lost directory gave already.
 

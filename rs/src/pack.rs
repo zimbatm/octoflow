@@ -212,6 +212,10 @@ pub fn pack_segment(data: &Path, segment: &Path) -> Result<Option<PathBuf>> {
                 }
             }
             Ok(None) => break None,
+            // The disk could not read: the segment stays as it is, and
+            // the next try packs it. Only a record that is there and
+            // wrong is damage.
+            Err(e) if e.chain().any(|cause| cause.is::<std::io::Error>()) => return Err(e),
             Err(e) => break Some(format!("{e:#}")),
         }
     };
@@ -226,8 +230,10 @@ pub fn pack_segment(data: &Path, segment: &Path) -> Result<Option<PathBuf>> {
                 fs::remove_file(&tmp)?;
             } else {
                 fs::rename(&tmp, &named)?;
-                File::open(wal::parquet_dir(data))?.sync_all()?;
             }
+            // also for the file that was there: the run that made it
+            // can have stopped before this, and the segment goes next
+            File::open(wal::parquet_dir(data))?.sync_all()?;
             Some(named)
         }
     };

@@ -230,6 +230,8 @@ pub fn read_segment(path: &Path) -> Result<Segment> {
                     damage: None,
                 })
             }
+            // the disk could not read: that says nothing about the record
+            Err(e) if e.chain().any(|cause| cause.is::<std::io::Error>()) => return Err(e),
             Err(e) => {
                 return Ok(Segment {
                     events,
@@ -334,6 +336,8 @@ impl Writer {
             // of its segment leaves both. Only the file of this segment
             // proves that: a later file says nothing about an earlier one.
             if files.iter().any(|f| f.0 == first) {
+                // the name of that file can be from just before the crash
+                File::open(parquet_dir(data))?.sync_all()?;
                 fs::remove_file(&path)?;
                 continue;
             }
