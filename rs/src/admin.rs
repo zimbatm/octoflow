@@ -622,28 +622,31 @@ fn write_text(data: &Path, path: &Path, text: &str) -> Result<()> {
 /// The events of each log segment that `keep` takes, with the first
 /// sequence of the segment.
 ///
-/// A closed segment that cannot be read to its end is an error: an
-/// event after that place would be missed, and the packer puts such a
-/// segment away in its next round. The open segment can end in a record
-/// that the receiver is writing.
+/// A segment with a wrong record is an error: an event after that place
+/// would be missed. The packer puts a closed one away in its next
+/// round. A record that the receiver is writing is not that: it is a
+/// short read, which ends the segment.
 fn log_events(
     data: &Path,
     keep: impl Fn(&Event) -> bool,
 ) -> Result<Vec<(u64, PathBuf, Vec<Event>)>> {
-    let listed = wal::list_segments(data)?;
-    let open = listed.len().saturating_sub(1);
     let mut found = Vec::new();
-    for (i, (first, path)) in listed.into_iter().enumerate() {
+    for (first, path) in wal::list_segments(data)? {
         match wal::read_segment(&path) {
             Ok(segment) => {
-                if let (Some(why), true) = (&segment.damage, i < open) {
+                if let Some(why) = &segment.damage {
                     bail!("{} cannot be read to its end ({why}): run again when the packer has taken it", path.display());
                 }
                 let events = segment.events.into_iter().filter(|e| keep(e)).collect();
                 found.push((first, path, events));
             }
             // packed and removed since the listing
-            Err(_) if !path.exists() => {}
+            Err(e)
+                if e.chain().any(|cause| {
+                    cause
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
+                }) => {}
             Err(e) => return Err(e),
         }
     }

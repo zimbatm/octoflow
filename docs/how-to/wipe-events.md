@@ -81,7 +81,7 @@ in part:
   the days whose daily files can still have its events. Note them: the
   file is the only record. When the packed files are wiped already, a
   later run of the same wipe finds no event and does not go to those
-  daily files;
+  daily files by itself: give it the days with `--daily-day`;
 - for one packed file, the object in the bucket can be wiped while the
   file on the disk is not. The backup then puts the file over the
   object again, if it had not sent that file before. Run the wipe
