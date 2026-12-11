@@ -100,4 +100,4 @@ same columns, so the one series of files goes on.
 
 ## License
 
-MIT License
+MIT License; see [LICENSE](LICENSE).
