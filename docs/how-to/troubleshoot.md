@@ -30,10 +30,11 @@ has it:
 
 ```console
 $ journalctl -u nginx | grep 'POST /webhook' | grep -v '" 200 '
-... "POST /webhook HTTP/1.1" 499 0 "-" "GitHub-Hookshot/..." rt=0.120 len=8840 uct=- uht=-
+... "POST /webhook HTTP/1.1" 499 0 "-" "GitHub-Hookshot/..." rt=0.120 len=8840 uct=- uht=- ev=check_run id=5f0c...
 ```
 
-`rt` is the time that the request took and `len` the bytes that nginx
+`ev` and `id` are the event type and the delivery id of the headers,
+so the line says which delivery was lost. `rt` is the time that the request took and `len` the bytes that nginx
 received. `uct` is the time to connect to the receiver and `uht` the
 time until its answer. A `-` is a step that did not begin.
 

@@ -522,7 +522,10 @@ in
         log_format octoflow_webhook '$remote_addr - $remote_user [$time_local] "$request" '
           '$status $body_bytes_sent "$http_referer" "$http_user_agent" '
           'rt=$request_time len=$request_length '
-          'uct=$upstream_connect_time uht=$upstream_header_time';
+          'uct=$upstream_connect_time uht=$upstream_header_time '
+          # also for a request that the sender cut: nginx has the headers
+          # before the body, and the receiver never sees such a request
+          'ev=$http_x_github_event id=$http_x_github_delivery';
       '';
       # A feed is one document for every reader of it, and feed readers
       # ask again and again: nginx keeps each one for the minute that the
