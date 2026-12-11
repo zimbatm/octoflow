@@ -220,6 +220,8 @@ pkgs.testers.runNixOSTest {
 
     with subtest("nginx passes a delivery to the receiver, also one of 2 MiB"):
       assert through_nginx("vm-nginx") == "200"
+      # the log line names the delivery, for one that the sender cuts
+      machine.wait_until_succeeds("journalctl -u nginx -o cat | grep '\" 200 .* ev=pull_request id=vm-nginx$'", timeout=30)
       machine.wait_until_succeeds(
         "(timeout 3 curl -sN 'http://127.0.0.1:8191/events/pr/111/7?last=10&payload=none' || true) | grep -q '\"id\":\"vm-nginx\"'",
         timeout=30,

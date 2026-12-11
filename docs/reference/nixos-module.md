@@ -14,7 +14,7 @@
 | `domain` | string or null | `null` | when set, nginx serves it with ACME: the landing page at `/`, `= /webhook` to the receiver, `/feed` to the readers through a cache, everything else to the readers with buffering off and a 1 h read timeout |
 | `webhook.listen` | string | `127.0.0.1:8190` | address of the receiver; systemd holds it |
 | `webhook.environmentFile` | path or null | `null` | systemd EnvironmentFile with `WEBHOOK_SECRET=` |
-| `webhook.accessLog` | string | `syslog:server=unix:/dev/log` | where nginx logs `/webhook`; the line is the combined format, then `rt=` the seconds the request took, `len=` the bytes received, `uct=` and `uht=` the time to connect to the receiver and to its answer |
+| `webhook.accessLog` | string | `syslog:server=unix:/dev/log` | where nginx logs `/webhook`; the line is the combined format, then `rt=` the seconds the request took, `len=` the bytes received, `uct=` and `uht=` the time to connect to the receiver and to its answer, `ev=` and `id=` the event type and the delivery id that the sender gave in its headers |
 | `serve.listen` | string | `127.0.0.1:8191` | address of the first reader |
 | `serve.secondListen` | string or null | `127.0.0.1:8192` | address of the second reader; `null` runs one reader |
 | `firstSequence` | positive integer | `1` | the sequence of the first event of a data directory that has none; see [Import an older archive](../how-to/import-an-archive.md) |
