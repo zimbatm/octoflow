@@ -158,7 +158,7 @@ enum Command {
         )]
         secret: String,
         /// Deliveries in a second; without it, as fast as the receiver answers
-        #[arg(long)]
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
         rate: Option<u32>,
         files: Vec<PathBuf>,
     },
