@@ -32,7 +32,7 @@ Every selector given must match. At least one is required.
 | `--repo ID` | a repository, by numeric id |
 | `--org ID` | an organization, by numeric id |
 | `--user ID` | every event that has the user in one of these places of its payload: the sender; the author, an assignee or a requested reviewer of the pull request or issue; the author of the comment or of the review; a member of the team, for a team event. This is more than the user route shows when the readers leave event types off that route (`DISPATCH_USER_SKIP_EVENTS`). A user that the payload names in another place, as the one that an `unassigned` event took off, is not found: select such an event with `--id` |
-| `--pr N`, `--issue N` | a pull request or an issue; combine with `--repo`. `--pr` takes the events of the pull request and the CI events that name it. A CI event that is on the route only by its head commit stays; select it with `--id` |
+| `--pr N`, `--issue N` | a pull request or an issue; combine with `--repo`. `--pr` takes the events of the pull request, the comments in its conversation, its review threads and the CI events that name it. A CI event that is on the route only by its head commit stays; select it with `--id` |
 | `--from DATE`, `--to DATE` | UTC days, inclusive, by `received_at`; `--to` needs `--from` |
 
 ## 3. Count first

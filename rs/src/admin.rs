@@ -402,6 +402,23 @@ pub struct Selector {
     pub to: Option<NaiveDate>,
 }
 
+/// The pull request of an event that is not filed under it by its type:
+/// a comment in the conversation of a pull request, which GitHub sends
+/// as a comment of an issue, and a review thread.
+fn pr_beside(kind: &str, payload: &[u8]) -> Option<u64> {
+    let holder = match kind {
+        "issue_comment" => "issue",
+        "pull_request_review_thread" => "pull_request",
+        _ => return None,
+    };
+    let v: serde_json::Value = serde_json::from_slice(payload).ok()?;
+    let holder = v.get(holder)?;
+    if kind == "issue_comment" && !holder.get("pull_request").is_some_and(|p| p.is_object()) {
+        return None;
+    }
+    holder.get("number")?.as_u64()
+}
+
 impl Selector {
     pub fn is_empty(&self) -> bool {
         self.ids.is_empty()
@@ -427,9 +444,11 @@ impl Selector {
             && self.repo.as_ref().is_none_or(|r| *r == f.repository_id)
             && self.org.as_ref().is_none_or(|o| *o == f.organization_id)
             && self.user.is_none_or(|u| f.users.contains(&u))
-            && self
-                .pr
-                .is_none_or(|n| (is_pr_type(kind) && f.number == n) || f.prs.contains(&(n as u32)))
+            && self.pr.is_none_or(|n| {
+                (is_pr_type(kind) && f.number == n)
+                    || f.prs.contains(&(n as u32))
+                    || pr_beside(kind, &e.payload) == Some(n)
+            })
             && self
                 .issue
                 .is_none_or(|n| is_issue_type(kind) && f.number == n)
@@ -726,6 +745,28 @@ pub async fn wipe(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_wipe_of_a_pull_request_takes_its_conversation_and_its_threads() {
+        let event = |kind: &str, payload: &str| Event {
+            event: kind.to_string(),
+            payload: payload.as_bytes().to_vec(),
+            ..sample(1)
+        };
+        let pr = Selector {
+            pr: Some(7),
+            ..Default::default()
+        };
+        let comment = r#"{"issue":{"number":7,"pull_request":{"url":"u"}},"comment":{"body":"x"}}"#;
+        assert!(pr.matches(&event("issue_comment", comment)));
+        let thread = r#"{"pull_request":{"number":7},"thread":{}}"#;
+        assert!(pr.matches(&event("pull_request_review_thread", thread)));
+        // a comment of an issue with that number is not of the pull request
+        let issue = r#"{"issue":{"number":7},"comment":{"body":"x"}}"#;
+        assert!(!pr.matches(&event("issue_comment", issue)));
+        let other = r#"{"issue":{"number":8,"pull_request":{}},"comment":{}}"#;
+        assert!(!pr.matches(&event("issue_comment", other)));
+    }
 
     #[test]
     fn only_a_key_with_the_day_layout_is_of_the_archive() {
