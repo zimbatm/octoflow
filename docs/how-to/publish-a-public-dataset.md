@@ -35,7 +35,8 @@ in the log, so a day can be written while all its packed files are
 there: for `retentionDays`, 30 by default. A file that is in
 the bucket stays there after that. `compact` only adds: it removes no
 file, and it does not put a file in the place of one that has an event
-which the new file would not have. Such a day prints `daily=skipped`.
+which the new file would not have. Such a day prints `daily=skipped`,
+or `daily=none` when the disk has no event of the day at all.
 
 ## 1. Write the first files
 

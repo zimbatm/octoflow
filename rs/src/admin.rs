@@ -447,6 +447,34 @@ fn names_account(payload: &[u8], id: u64) -> bool {
     serde_json::from_slice(payload).is_ok_and(|v| within(&v, id))
 }
 
+/// Whether a CI event names the pull request, in the whole of its list.
+/// The index keeps 16 of them for the routes; a wipe must not stop there.
+fn ci_names_pr(kind: &str, payload: &[u8], repository_id: &str, number: u64) -> bool {
+    if !matches!(
+        kind,
+        "check_run" | "check_suite" | "workflow_run" | "workflow_job"
+    ) {
+        return false;
+    }
+    let Ok(v) = serde_json::from_slice::<serde_json::Value>(payload) else {
+        return false;
+    };
+    let named = v
+        .get(kind)
+        .and_then(|ci| ci.get("pull_requests"))
+        .and_then(|list| list.as_array());
+    named.into_iter().flatten().any(|pr| {
+        // one whose base is another repository is not of this one
+        let base = pr
+            .get("base")
+            .and_then(|b| b.get("repo"))
+            .and_then(|r| r.get("id"))
+            .and_then(json_id);
+        pr.get("number").and_then(json_id) == Some(number)
+            && base.is_none_or(|id| id.to_string() == repository_id)
+    })
+}
+
 /// A GitHub id, which is a number or a string of digits.
 fn json_id(v: &serde_json::Value) -> Option<u64> {
     v.as_u64().or_else(|| v.as_str()?.parse().ok())
@@ -519,6 +547,7 @@ impl Selector {
             && self.pr.is_none_or(|n| {
                 (is_pr_type(kind) && f.number == n)
                     || u32::try_from(n).is_ok_and(|n| f.prs.contains(&n))
+                    || ci_names_pr(kind, &e.payload, &f.repository_id, n)
                     || pr_beside(kind, &e.payload) == Some(n)
             })
             && self
@@ -684,6 +713,9 @@ pub async fn wipe(
 ) -> Result<()> {
     if selector.is_empty() {
         bail!("a wipe needs a selector: --id, --event, --repo, --org, --user, --pr, --issue or --from");
+    }
+    if !selector.daily_days.is_empty() && !matches!(bucket, Some((_, _, Some(_)))) {
+        bail!("--daily-day needs the bucket of the daily files: S3_BUCKET and the settings of the units");
     }
     let _lock = lock(data)?;
     // A wipe that began and did not end is run again as it was: the
@@ -902,6 +934,17 @@ mod tests {
             ..Default::default()
         };
         assert!(!b7.matches(&event("sub_issues", child)));
+        // the 17th pull request of a CI event, past what the index keeps
+        let many: Vec<String> = (1..=17).map(|n| format!(r#"{{"number":{n}}}"#)).collect();
+        let run = format!(
+            r#"{{"check_run":{{"pull_requests":[{}]}},"repository":{{"id":1}}}}"#,
+            many.join(",")
+        );
+        let last = Selector {
+            pr: Some(17),
+            ..Default::default()
+        };
+        assert!(last.matches(&event("check_run", &run)));
         // an id as a string
         let owner = r#"{"repository":{"id":1,"owner":{"login":"a","id":"99"}}}"#;
         assert!(author.matches(&event("push", owner)));
