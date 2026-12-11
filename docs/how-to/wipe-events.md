@@ -115,11 +115,12 @@ in part:
   the day **before** the day of the event:
   [`restore --from`](restore-from-the-archive.md) takes the files by
   the day of their first event, and the first events of a day are in a
-  file of the day before. Stop the daily timer of the host for that
-  time (`systemctl stop octoflow-rs-compact.timer`, and wait for a run
-  that is in progress): the wipe on the other directory and the daily
-  job of the host do not know of each other, and both write the daily
-  files. And run the same wipe on the host too: the restored directory
+  file of the day before. Stop the daily timer and the backup of the host for that
+  time (`systemctl stop octoflow-rs-compact.timer octoflow-rs-archive`,
+  and wait for a daily run that is in progress): the wipe on the other
+  directory does not know of them. The daily job writes the daily
+  files too, and the backup can send a file of the host over an object
+  that the wipe changed. Start them again after both wipes. And run the same wipe on the host too: the restored directory
   also has events that the host still has on its disk, and a wipe
   changes only the directory that it runs on, and the bucket.
 - It does not touch the objects of another prefix, for example the

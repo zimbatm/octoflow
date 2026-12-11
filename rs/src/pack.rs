@@ -226,8 +226,10 @@ pub fn pack_segment(data: &Path, segment: &Path) -> Result<Option<PathBuf>> {
                 fs::remove_file(&tmp)?;
             } else {
                 fs::rename(&tmp, &named)?;
-                File::open(wal::parquet_dir(data))?.sync_all()?;
             }
+            // also for the file that was there: the run that made it
+            // can have stopped before this, and the segment goes next
+            File::open(wal::parquet_dir(data))?.sync_all()?;
             Some(named)
         }
     };

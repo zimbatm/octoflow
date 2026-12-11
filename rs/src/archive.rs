@@ -77,7 +77,9 @@ pub fn key_of(path: &Path, prefix: &str) -> Result<Key> {
 /// ones it takes one in the order of the environment, so both are named.
 pub fn endpoint(explicit: Option<&str>) -> Option<String> {
     let named = |want: &str| {
-        let mut values: Vec<String> = std::env::vars()
+        // `vars_os`: `vars` stops the program at a value that is no UTF-8
+        let mut values: Vec<String> = std::env::vars_os()
+            .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
             .filter(|(name, _)| name.starts_with("AWS_") && name.to_ascii_lowercase() == want)
             .map(|(_, value)| value)
             .collect();

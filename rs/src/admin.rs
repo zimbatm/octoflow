@@ -70,19 +70,20 @@ fn daily_key(daily: &str, day: NaiveDate) -> Key {
 
 /// Yesterday, and the days of the week before it that have no daily
 /// file: a timer that missed some days catches up.
-pub async fn days_to_compact(store: &dyn ObjectStore, daily: &str) -> Vec<NaiveDate> {
+pub async fn days_to_compact(store: &dyn ObjectStore, daily: &str) -> Result<Vec<NaiveDate>> {
     let mut days = Vec::new();
     for back in (2..=7).rev() {
         let day = chrono::Utc::now().date_naive() - chrono::Days::new(back);
-        if matches!(
-            store.head(&daily_key(daily, day)).await,
-            Err(object_store::Error::NotFound { .. })
-        ) {
-            days.push(day);
+        let key = daily_key(daily, day);
+        match store.head(&key).await {
+            Ok(_) => {}
+            Err(object_store::Error::NotFound { .. }) => days.push(day),
+            // not "it has a file": the day would leave the week unwritten
+            Err(e) => return Err(e).with_context(|| format!("look for {key}")),
         }
     }
     days.push(yesterday());
-    days
+    Ok(days)
 }
 
 /// Writes `{daily}/{day}.parquet` for each day from the packed files on

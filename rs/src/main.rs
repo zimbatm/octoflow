@@ -579,7 +579,7 @@ fn main() -> Result<()> {
                 (Some(day), _) => vec![day],
                 (None, Some(from)) => from.iter_days().take_while(|d| *d <= last).collect(),
                 // the timer: also the days that it missed
-                (None, None) => runtime.block_on(admin::days_to_compact(&store, &daily)),
+                (None, None) => runtime.block_on(admin::days_to_compact(&store, &daily))?,
             };
             runtime.block_on(admin::compact(&data_dir, &store, &daily, &days, dry_run))
         }
