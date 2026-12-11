@@ -1,140 +1,134 @@
 # Troubleshoot
 
 Each section starts from a symptom. Logs go to stderr (hivemind shows
-them) or the journal (`journalctl -u octoflow-<service>` on NixOS).
-Metrics are on `METRICS_LISTEN_ADDR` when it is set; the NixOS module
-sets one port per unit.
+them) or to the journal (`journalctl -u octoflow-rs-ingest` and so on,
+on NixOS). Metrics are on `METRICS_LISTEN_ADDR` when it is set; the
+NixOS module sets one port per unit.
 
 ## GitHub shows failed deliveries
 
-Open the delivery in GitHub's "Recent Deliveries" and read the response.
+Open the delivery in the "Recent Deliveries" of the hook and read the
+response.
 
 | Response | Cause | Fix |
 |---|---|---|
 | 401 Invalid signature | the secret in GitHub differs from `WEBHOOK_SECRET` | set the same value on both sides, then "Redeliver" |
-| 400 Content-Type must be application/json | the webhook uses form encoding | change the content type in GitHub |
-| 403 Organization not allowed | `WEBHOOK_ALLOWED_ORGS` does not list it | add the organization |
-| 413 Payload too large | over 25 MB | GitHub's own limit; nothing to do |
-| 503 Failed to store event | NATS did not acknowledge within the request timeout | check NATS; "Redeliver" once it is back |
-| connection refused or timeout | the receiver is down or unreachable | `systemctl status octoflow-webhook`, nginx, DNS |
+| 400 | the webhook uses form encoding, or the body is not JSON | set the content type to `application/json` in GitHub |
+| 403 | `WEBHOOK_ALLOWED_ORGS` does not list the organization | add it |
+| 413 | a body above 25 MB | the limit of GitHub itself; nothing to do |
+| 503 | the receiver could not write the delivery | the disk: `df`, and `journalctl -u octoflow-rs-ingest`; "Redeliver" when the cause is gone |
+| 502 | nginx could not reach the receiver | `systemctl status octoflow-rs-ingest.socket` |
+| connection refused or timeout | the host or nginx is down or not reachable | nginx, DNS, the firewall |
 
 `octoflow_webhook_requests_total` counts every delivery by status.
 
-A delivery that GitHub gave up on is not in that counter when nginx
-did not pass it on. With the NixOS module, the nginx log has it:
+## A delivery never reached the receiver
+
+A delivery that the sender gave up on is in no counter of Octoflow,
+because nginx did not pass it on. With the NixOS module, the nginx log
+has it:
 
 ```console
 $ journalctl -u nginx | grep 'POST /webhook' | grep -v '" 200 '
-... "POST /webhook HTTP/1.1" 499 0 "-" "GitHub-Hookshot/..." rt=10.002 len=18734211 uct=- uht=-
+... "POST /webhook HTTP/1.1" 499 0 "-" "GitHub-Hookshot/..." rt=0.120 len=8840 uct=- uht=-
 ```
 
-`uct` is the time to connect to the receiver and `uht` the time until its
-reply. A `-` is a step that did not end. nginx gives 400 when GitHub
-closes during the upload, and 499 when it closes after the upload.
+`rt` is the time that the request took and `len` the bytes that nginx
+received. `uct` is the time to connect to the receiver and `uht` the
+time until its answer. A `-` is a step that did not begin.
 
 | Status | Fields | Cause |
 |---|---|---|
+| 499, 400 | `uct=-`, `rt` small | the sender closed the request before it had sent the whole body |
+| 408 | `uct=-`, `rt=60` | the sender stopped in the middle and stayed silent |
 | 400 | `rt` near 10, `len` large | the upload of a large payload took longer than GitHub waits |
-| 400 | `rt` near 10, `len` small | the network between GitHub and the host |
-| 499 | `uct=-` | nginx did not get a connection to the receiver |
-| 499 | `uct` is a number, `uht=-` | the receiver did not reply in time; when it logs `Failed to publish event`, NATS did not take the publish |
+| 499 | `uct` is a number, `uht=-` | the receiver did not answer in time: see its journal |
+| 502 | | the socket of the receiver is down |
+
+The first two rows are on the side of the sender or of the network, and
+nothing on the host repairs them. A person with admin rights on the
+hook can send such a delivery again.
+
+A delivery with `rt` near 5 seconds and a status of 200 is not lost:
+one packet of it was lost on the way and sent again.
+
+## The receiver does not start
+
+| Log line | Cause |
+|---|---|
+| `WEBHOOK_SECRET is not set` | give it the secret; `WEBHOOK_ALLOW_UNSIGNED=true` is for tests only |
+| an error about the data directory | `OCTOFLOW_DATA_DIR` is not set, or the unit may not write it |
+| a segment kept as `*.damaged` | a record of a log segment was damaged on the disk. The events before it are packed; the file stays for a look |
+
+After a stop that was not clean, the receiver leaves 1,000,000 sequences
+unused. That is as it must be; see
+[the sequence](../explanation/architecture.md#the-sequence).
+
+## A stream gets nothing
+
+| Check | Meaning |
+|---|---|
+| `curl -s .../stats` | `last_sequence` rises when events arrive. If not, the fault is before the readers: the deliveries |
+| `curl -N '.../events?last=3&payload=none'` | events here and none on your route: the route or its filters select nothing |
+| a 404 on a name | the server has no event with that name yet. Use the numeric id |
+| a 503 | the reader has 1,000 streams, or the address has 20 connections through nginx |
+| `"reset": true` in `connected` | your `Last-Event-ID` is not of this server; the stream began at the live end |
+
+`octoflow_stream_last_event_timestamp_seconds` of a reader is the time
+of its newest event. A reader that is behind the receiver has an older
+one than the other reader.
 
 ## The Status section of the page looks wrong
 
 The landing page reads [`GET /status`](../reference/sse-api.md#status).
-`curl -s http://localhost:8080/status | jq 'del(.events, .refused)'`
-prints the totals without the two series.
+`curl -s .../status | jq 'del(.events, .refused)'` prints the totals
+without the two series.
 
-| Symptom | Cause | Check |
-|---|---|---|
-| "No status from this server" | the SSE server is older than `/status`, or answers 503 | `curl -i .../status`; the SSE log names the NATS error |
-| the chart is flat at zero, the last event is recent | the dispatcher is down or behind; it writes the counts | `systemctl status octoflow-dispatcher`, `octoflow_consumer_pending{consumer="event-dispatcher"}` |
-| the last event is old | nothing reaches the stream | "Recent Deliveries" in GitHub, then `systemctl status octoflow-webhook` |
-| refused deliveries above zero | the receiver answered 503, 413 or 400 to a delivery | `octoflow_webhook_requests_total` by `status`, and the table above |
-| GitHub shows failed deliveries, the page shows none refused | the request did not reach the receiver (502 from nginx, DNS), or the status is one that is not counted | the nginx log; 401 and 403 are never counted |
+| Symptom | Cause |
+|---|---|
+| the last event is old | nothing reaches the receiver: the "Recent Deliveries" of the hook, then the nginx log |
+| refused deliveries above zero | the receiver answered 503, 413 or 400 to a delivery: `octoflow_webhook_requests_total` by `status` |
+| GitHub shows failed deliveries, the page shows none refused | the request did not reach the receiver, or its status is one that is not counted: 401 and 403 are refused on purpose |
 
-The counts are in the KV bucket `octoflow_status`:
-`nats kv ls octoflow_status`, then `nats kv get octoflow_status events.2026-11-22T10`.
-To start the chart again from zero, `nats kv del octoflow_status -f`
-deletes the bucket; the writers create it again with their next count.
+## Nothing arrives in the bucket
 
-## The receiver does not start
+| Check | Meaning |
+|---|---|
+| `systemctl status octoflow-rs-archive` | the unit exists only with a bucket in the configuration |
+| `journalctl -u octoflow-rs-archive` | the error of the store: credentials, endpoint, region |
+| `octoflow_archive_files_waiting` | packed files that are not in the bucket yet. It is 0 or 1 when the backup is well |
+| `octoflow_archive_failures_total` | failed passes. The backup tries again, with a wait of up to 5 minutes |
 
-`WEBHOOK_SECRET is not set` in the log: set it, or set
-`WEBHOOK_ALLOW_UNSIGNED=true` for a local setup only.
+No file leaves the disk before it is in the bucket, so a backup that
+fails loses nothing while the disk has room.
 
-`Failed to connect to NATS`: `NATS_URL` points nowhere, or NATS has no
-JetStream (`nats-server -c nats.conf`).
+## The daily file is missing
 
-## Events are stored but a consumer gets nothing
+`journalctl -u octoflow-rs-compact` has one line for each day that the
+job wrote. The timer writes yesterday and the days of the week before
+it that have no file. For an older day, run
+`octoflow-rs compact --day DATE` while the packed files of that day are
+on the disk.
 
-- Check the subject. `nats sub "github.events.>"` prints everything;
-  narrow down from there. Ids are numeric; a login in the subject
-  matches nothing.
-- Fan-out copies come from the dispatcher. If only
-  `github.events.org.>` has messages, the dispatcher is down or behind:
-  `nats consumer info GITHUB_EVENTS_RAW event-dispatcher`.
-- A durable consumer created with `DeliverNew` skips what was stored
-  before it existed.
+## A feed is empty or old
 
-## The dispatcher logs "Dropping undecodable message"
+| Symptom | Cause |
+|---|---|
+| no entry | the feed has no CI events unless `type` asks for them; a feed with `action` looks at the newest 2,000 events of its route and types |
+| a minute behind | the cache of nginx keeps a feed for a minute |
+| a 400 | a parameter that a feed does not take; a feed takes `last`, `type`, `action` and `ref` |
+| a 308 | the address was not in its one form; a feed reader follows it |
+| a 503 | too many feeds at a time; the answer has `Retry-After` |
 
-Something published a non-event into the stream, usually a `nats pub`
-by hand. The message is terminated and no harm is done.
+## A reader uses much memory
 
-## Nothing arrives in S3
+A reader takes about 50 bytes for each event in its index, so its
+memory follows the retention. Past `memoryMax` the kernel stops the
+reader, systemd starts it again, and the other reader answers
+meanwhile. Lower `retentionDays`, or raise `memoryMax.serve`.
 
-- The s3 service only runs with `S3_BUCKET`; in `octoflow all` it is
-  skipped silently without it.
-- Uploads happen every 1000 events, one hour after the first event of a
-  batch (`S3_BATCH_TIMEOUT`), and on stop.
-  With few events, wait for the hour, lower the timeout, or stop the service.
-- `Failed to write batch to S3` in the log names the cause: credentials,
-  a missing bucket, a wrong endpoint. The batch is not lost: its
-  messages are redelivered from NATS after `AckWait` (batch timeout plus
-  two minutes) and uploaded with the next batch.
-- `octoflow_s3_batches_written_total{status="upload_error"}` counts the
-  failures.
+## A wipe ends with an error
 
-## SSE clients get nothing
-
-- `curl -N 'http://localhost:8080/events?last=5'` must print a
-  `connected` event at once. If not, the SSE server is down or NATS is.
-- A route with a non-numeric id answers 404.
-- Behind a proxy, buffering must be off and the read timeout long; the
-  NixOS module configures nginx that way.
-- `octoflow_sse_clients` shows how many connections the server sees.
-
-## public-ingest publishes little or nothing
-
-That is often expected; see [Public events](../explanation/public-events.md).
-Otherwise:
-
-- `GitHub rate limit reached` in the log: add `GITHUB_TOKEN`.
-- `Failed to look up <repo>`: the name is wrong or the repository is
-  private.
-- `octoflow_public_ingest_polls_total{status="error"}` grows: read the
-  log line next to it.
-
-## The stream grows too large
-
-Every event is stored once per routed subject, 3 to 6 copies, for 7
-days by default (`NATS_STREAM_MAX_AGE`). `octoflow_stream_messages`
-and `octoflow_stream_bytes` show the trend. To drop everything at once:
-`nats stream purge GITHUB_EVENTS_RAW -f` keeps the consumers and removes
-the messages. [Architecture](../explanation/architecture.md) says what a
-smaller stream would take.
-
-## A name route answers 404, or the status chart has a gap
-
-The name index and the status counts are filled by the dispatcher as
-events arrive. After an upgrade from a version without them, or after
-their KV bucket was deleted, they start empty. Fill them from the
-stream:
-
-```bash
-octoflow reindex
-```
-
-It needs the same `NATS_*` settings as the services. See
-[Filling the buckets again](../reference/subjects.md#filling-the-buckets-again).
+Run it again. It says how many events are still in the open log
+segment; those can be wiped after the segment is packed, five minutes
+at most. See [Wipe events](wipe-events.md).

@@ -1,8 +1,8 @@
 # Atom feeds
 
-The Rust read server (`octoflow-rs serve`) gives each route of the
+The readers (`octoflow-rs serve`) give each route of the
 [SSE API](sse-api.md) as an Atom feed: the newest events of the route as one
-document, for a feed reader. The Go `octoflow sse` server has no feeds.
+document, for a feed reader.
 
 A stream is for a program that stays connected. A feed is for a person, or
 for a program that asks from time to time.
@@ -116,7 +116,7 @@ entry first.
 | feed `id`, `link rel="self"` | the address of the feed in one form: the host and the path that were asked, then `last`, `type`, `action` and `ref` in this order |
 | feed `title` | the site title, what the route is of, and the selection |
 | feed `updated` | the time of the newest entry |
-| entry `id` | `urn:uuid:` and the delivery id of GitHub; it is the `id` of the event in a stream |
+| entry `id` | `urn:uuid:` and the delivery id of GitHub in lower case; that id is the `id` of the event in a stream. For a delivery id that is no UUID, as one of a test: `urn:octoflow:delivery:` and the id, with escapes |
 | entry `title` | one sentence, for example `PR #1234 merged by alice: the title` |
 | entry `updated` | when Octoflow received the event |
 | entry `author` | the sender of the event |
@@ -165,8 +165,8 @@ change.
   readers of one feed cost one request in a minute, and nginx answers a
   reader that has the document with a 304. So a feed can be a
   minute behind the stream, and an event that was
-  [wiped](../how-to/wipe-events.md) can stay in it for that minute, and
-  no longer: nginx gives no copy that is past its minute. A reader
+  [wiped](../how-to/wipe-events.md) can stay in it for that minute:
+  nginx gives no copy that is past its minute. A reader
   sees a wipe a moment after it (a quarter of a second at most); when
   nginx asks in that moment, the event can stay for a second minute.
 - The server builds at most two feeds at a time. A request that waits

@@ -24,7 +24,7 @@ nginx and ACME when `services.octoflow.domain` is set. For a laptop, a
 tunnel works:
 
 ```bash
-cloudflared tunnel --url http://localhost:8080
+cloudflared tunnel --url http://127.0.0.1:8190
 ```
 
 ## 3. Add the webhook in GitHub
@@ -48,10 +48,10 @@ even on a public repository: `repository_advisory`,
 `code_scanning_alert`, `dependabot_alert`,
 `repository_vulnerability_alert`, `security_and_analysis`, the
 `exemption_request_*` and `dismissal_request_*` events, `deploy_key`
-and `custom_property_values`. The stream and the archive expose
-everything they hold, so leave those unchecked unless every reader is
-trusted with them. An event that slipped through is removed with
-[`octoflow wipe`](wipe-events.md).
+and `custom_property_values`. The streams, the feeds and the files give out
+all that the receiver takes, so leave those unchecked unless every
+reader is trusted with them. An event that slipped through is removed
+with [`octoflow-rs wipe`](wipe-events.md).
 
 ## 4. Restrict the organizations, optionally
 
@@ -70,10 +70,10 @@ Create a label or open an issue in a repository of the organization,
 then:
 
 ```bash
-nats sub "github.events.org.>"
+curl -N 'https://your-domain/events?last=3&payload=none'
 ```
 
-or look at the delivery in GitHub: a 200 means stored; a 401 means the
-secrets differ; a 503 means NATS did not acknowledge, and you can press
-"Redeliver" once it is back. See [Troubleshoot](troubleshoot.md) for the
+or look at the delivery in GitHub: a 200 means accepted (the answer says `stored`, `duplicate` for a delivery that the receiver has already, or `pong` for the ping of a new hook, which is not stored); a 401 means the
+secrets differ; a 503 means the receiver could not write it, and you
+can press "Redeliver" once the cause is gone. See [Troubleshoot](troubleshoot.md) for the
 rest.

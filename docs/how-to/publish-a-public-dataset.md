@@ -1,13 +1,14 @@
 # Publish a public dataset
 
-The s3 service writes about 170 small Parquet files a day for a busy
-repository. `octoflow compact` makes one file per day of them, at a key
+The receiver packs the events into a small Parquet file every five
+minutes. `octoflow-rs compact` makes one file per day of them, at a key
 that does not change. DuckDB, ClickHouse and pandas read that file
-directly over HTTPS. This page is for the operator; the reader's side is
-in [Query the Parquet archive](query-the-parquet-archive.md#the-daily-files-over-https).
+directly over HTTPS. This page is for the operator; the side of the
+reader is in
+[Query the Parquet files](query-the-parquet-archive.md#the-daily-files-over-https).
 
 Octoflow never makes a bucket public. You do that step yourself, and
-only for the prefix you choose.
+only for the prefix that you choose.
 
 ## What `compact` writes
 
@@ -20,58 +21,61 @@ github-events-daily/2026-11-21.parquet
 
 | Property | Value |
 |---|---|
-| Rows | every event received on that day, by `received_at` |
+| Rows | every event received on that day, by `received_at`, that the disk had when the file was written |
 | Order | `received_at`, then `id` |
-| Duplicates | one row per `id`; the earliest stays |
-| Columns | the same as a batch file, see [Event format](../reference/event-format.md#parquet-row) |
+| Duplicates | one row per `id` |
+| Columns | see [Event format](../reference/event-format.md#daily-file) |
 | Row groups | about 64 MiB of payload each, about 5000 events |
-| Source | the batch files uploaded on that day and on the next one |
+| Source | the packed files on the disk of the host |
 
-`S3_DAILY_PREFIX` is `{S3_KEY_PREFIX}-daily` by default. It must not be
-inside the batch prefix, and the batch prefix must not be inside it.
-`restore` and `wipe` list the batch prefix, and must not get a daily
-file. The command refuses to start otherwise.
+`S3_DAILY_PREFIX` is `{S3_KEY_PREFIX}-daily` by default.
 
-The batch files stay. `restore` reads only them.
-
-One row per `id` holds inside one day. GitHub can redeliver an event on
-a later day; that day then has a row with the same `id`.
+The source is the disk, the packed files and the events that are still
+in the log, so a day can be written while all its packed files are
+there: for `retentionDays`, 30 by default. A file that is in
+the bucket stays there after that. `compact` only adds: it removes no
+file, and it does not put a file in the place of one that has an event
+which the new file would not have. Such a day prints `daily=skipped`.
 
 ## 1. Write the first files
 
-The command reads the same settings as the s3 service. It does not need
-NATS.
+The command reads the data directory and the settings of the backup;
+see [Command line](../reference/cli.md#tools).
 
 ```bash
-octoflow compact --from 2026-11-01 --dry-run
-octoflow compact --from 2026-11-01
+octoflow-rs compact --from 2026-11-20 --to 2026-11-21 --dry-run
+octoflow-rs compact --from 2026-11-20 --to 2026-11-21
 ```
 
+Give days that the disk has. Look at the dry run first: a day with
+`events=0` or `daily=skipped` is a day that this host cannot write.
+
 ```
-compact 2026-11-20: files=171 rows=164810 events=164795 duplicates=15 daily=written key=github-events-daily/2026-11-20.parquet
-compact 2026-11-21: files=168 rows=165230 events=165230 duplicates=0 daily=written key=github-events-daily/2026-11-21.parquet
+compact 2026-11-20: files=288 events=164795 duplicates=0 daily=written key=github-events-daily/2026-11-20.parquet
+compact 2026-11-21: files=291 events=165230 duplicates=0 daily=written key=github-events-daily/2026-11-21.parquet
 ```
 
 | Flag | Selects |
 |---|---|
-| none | yesterday, in UTC |
+| none | yesterday, in UTC, and the days of the week before it that have no file |
 | `--day DATE` | one day; today is allowed and gives a partial file |
 | `--from DATE`, `--to DATE` | a range, inclusive; `--to` is yesterday by default |
-| `--dry-run` | reads and counts, writes nothing |
+| `--dry-run` | reads and counts, changes nothing in the bucket |
 
-`files` counts the batch files read. `rows` counts their rows of that
-day. `events` counts the rows written. `daily` is `written`, `removed`,
-`none` or `dry-run`.
+`files` counts the packed files read, and `events` the rows written.
+`daily` is `written`, `none` (the day has no event; a file that is
+there stays), `skipped` or `dry-run`. A day is skipped when the file in
+the bucket has an event that the disk no longer has. A dry run changes nothing in the bucket;
+it still writes its work file in the data directory.
 
-A run for a day that has a file writes the file again. The result
-depends only on the batch files: the same batch files give the same
-bytes. A late batch or a wipe gives the new state. A day without events
-writes nothing; if a daily file was there, the command removes it.
+A run for a day that has a file writes the file again, with the events
+that came since, when the disk has every event of that file. If not,
+it leaves the file (`daily=skipped`). The rows and their order are the
+same for the same events; the row groups can differ. Only a [wipe](wipe-events.md) takes a
+daily file away, when it took the last event of the day.
 
-The command does not hold a day in memory. A day with 2.2 GB of payloads
-in 170 batch files took 13 seconds and 650 MB against a local store.
-With `GOMEMLIMIT=400MiB` it took 49 seconds and 250 MB. The need follows
-the size of the batch files, not the size of the day.
+A day of nixpkgs, 180,000 events, took some seconds and 340 MB of
+memory.
 
 ## 2. Run it every day
 
@@ -81,14 +85,16 @@ On NixOS:
 services.octoflow.s3.daily.enable = true;
 ```
 
-This adds `octoflow-compact.timer`, at 03:00 UTC, and
-`octoflow-compact.service`, which compacts yesterday. See the
+This adds `octoflow-rs-compact.timer`, at 03:00 UTC, and
+`octoflow-rs-compact.service`. See the
 [NixOS module](../reference/nixos-module.md). On other systems, run
-`octoflow compact` from cron after 01:00 UTC: the s3 service uploads the
-last events of a day up to `S3_BATCH_TIMEOUT` after midnight.
+`octoflow-rs compact` from cron some minutes after midnight UTC or
+later: the receiver packs the last events of a day up to five minutes
+after midnight.
 
-The timer compacts one day. After a stop of more than a day, run
-`octoflow compact --from DATE` for the days it did not do.
+After a stop of some days, the next run also writes the days of the
+last week that have no file. For more, run
+`octoflow-rs compact --from DATE`.
 
 ## 3. Make the daily prefix readable
 
@@ -110,7 +116,7 @@ and most compatible stores) take a policy for one prefix:
 }
 ```
 
-Do not allow `s3:ListBucket` to everyone unless you want the batch keys
+Do not allow `s3:ListBucket` to everyone unless you want the other keys
 to be visible too. Without it a reader cannot list the days, so publish
 the first day of the dataset next to the URL.
 
@@ -124,24 +130,27 @@ want your own domain. Forward only the daily prefix. Check these points:
   a new compaction of an old day. A daily file can change.
 - CORS allows `GET` and the `Range` header if browsers read the files.
 
-The batch prefix holds the same events as the daily prefix. Both are
-public GitHub activity. Keep the batch prefix private only if you want
-to: it is not a secret, but nobody needs it to read the dataset.
+Before you make a prefix public, know what the hook sends. A file has
+the whole payload of each event. Some event types have payloads that are
+not public, also for a public repository: security advisories and
+alerts; see
+[Configure the GitHub webhook](configure-github-webhook.md#3-add-the-webhook-in-github).
+Publish only when the receiver gets none of those, or after a
+[wipe](wipe-events.md) of what slipped through.
+
+The prefix of the packed files holds the same events as the daily
+prefix. Nobody needs it to read the dataset: keep it private.
 
 ## 4. Know what a wipe does
 
-`octoflow wipe` removes the selected events from the stream, from the
-batch files and from the daily files, in that order. See
+`octoflow-rs wipe` removes the selected events from the packed files,
+from their objects in the bucket and from the daily files. See
 [Wipe events](wipe-events.md). For a public dataset:
 
 - Run the wipe with the `S3_KEY_PREFIX` and `S3_DAILY_PREFIX` of the
-  compaction. With other values it does not find the daily files, and
-  `wipe daily: files=0` tells you so.
-- A daily file with a selected event is written again without it, from
-  its own rows. A file left without rows is removed.
-- The command reads the file again after it wrote it. If a selected
-  event is still there, the command fails with exit status 1. This
-  occurs when a compaction ran at the same time. Run the wipe again.
+  units. With other values it does not find the daily files.
+- A daily file with a selected event is written again without it. A day
+  with no event left has no file.
 - Copies that readers already downloaded stay with them. A CDN keeps
   its copy until you purge it. A bucket with versions keeps the old
   version until you delete it.

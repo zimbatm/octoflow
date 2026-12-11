@@ -1,7 +1,7 @@
 # Stream events to a browser
 
-The SSE server turns a subject into a `text/event-stream` that a
-browser's `EventSource` reads. No client library is needed.
+A reader gives each route as a `text/event-stream` that the
+`EventSource` of a browser reads. No client library is needed.
 
 ## 1. Choose the route
 
@@ -51,11 +51,11 @@ call `fetch(url)` first and read the `error` of a 404.
 
 GitHub events carry no event name, so `onmessage` receives every type;
 the type is in `event.event`. The `connected` event comes
-first; `error` events end the stream when the server lost JetStream.
+first; an `error` event ends the stream, and the browser connects again.
 
 ## 3. Resume after a reconnect
 
-Each event's `id` is the JetStream sequence. `EventSource` reconnects by
+The `id` of each event is its sequence. `EventSource` reconnects by
 itself and sends the last id as `Last-Event-ID`; the server resumes after
 it and ignores `?since=` and `?last=` on that request. Nothing to do on
 your side.
@@ -101,13 +101,13 @@ long; the NixOS module sets this.
 ## 7. Try it from the shell
 
 ```bash
-curl -N 'http://localhost:8080/events?last=3'
-curl -N -H 'Last-Event-ID: 42' 'http://localhost:8080/events/org/222'
-curl -N 'http://localhost:8080/events/repo/111?since=2h&type=pull_request'
-curl -N 'http://localhost:8080/events?last=100&payload=none'
-curl http://localhost:8080/stats
+curl -N 'http://127.0.0.1:8191/events?last=3'
+curl -N -H 'Last-Event-ID: 42' 'http://127.0.0.1:8191/events/org/222'
+curl -N 'http://127.0.0.1:8191/events/repo/111?since=2h&type=pull_request'
+curl -N 'http://127.0.0.1:8191/events?last=100&payload=none'
+curl http://127.0.0.1:8191/stats
 ```
 
-The dashboard in `web/index.html` is a complete client; serve it with
-`octoflow dashboard` or any static file server. It finds the SSE server
+The landing page in `web/index.html` is a complete client; serve it with
+any static file server. It finds the SSE server
 from its own origin, or takes `?sse=https://host` in the page URL.

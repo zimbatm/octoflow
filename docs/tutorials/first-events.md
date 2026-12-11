@@ -1,169 +1,135 @@
 # Your first events
 
 In this tutorial you run Octoflow on your machine, send it a GitHub
-delivery, and follow that event through NATS, the SSE server and the S3
-archive. At the end you run a consumer that reacts to it. It takes about
-fifteen minutes. You need Nix with flakes; everything else comes from the
-repository's development shell.
+delivery, and read that event three ways: as a stream, as a feed and as
+a Parquet file. It takes about ten minutes. You need Nix with flakes;
+everything else comes from the development shell of the repository.
 
 ## 1. Enter the development shell
 
 ```bash
 git clone https://github.com/zimbatm/octoflow
 cd octoflow
-nix develop
-```
-
-The shell has Go, `nats-server`, the `nats` CLI, `rustfs` (a local S3
-store) and `hivemind`. Create the environment file:
-
-```bash
 cp .env.example .env
+nix develop
 ```
 
-The example sets `WEBHOOK_SECRET=change-me` and points the s3 service at
-the local store. That is all you need here.
+The shell has the Rust tools, `rustfs` (a local S3 store), `hivemind`
+and `duckdb`, and it loads `.env`. The example file sets
+`WEBHOOK_SECRET=change-me`, the data directory `.data/octoflow` and the
+local store.
 
-## 2. Start everything
-
-Leave the shell from step 1 and open a new one, so that `.env` is loaded,
-then:
+## 2. Start the units
 
 ```bash
-nix develop
-make run
+hivemind
 ```
 
-Hivemind starts NATS, rustfs and one `octoflow all` process. After a few
-seconds you see lines like these:
+Hivemind runs the Procfile: the local S3 store, the receiver on
+`127.0.0.1:8190`, a reader on `127.0.0.1:8191` and the backup. The first
+start compiles the binary, which takes some minutes. Then you see:
 
 ```
-octoflow | ... msg="Created stream" name=GITHUB_EVENTS_RAW subjects=[github.events.>]
-octoflow | ... msg="HTTP listening" address=:8080
-octoflow | ... msg="Starting service" service=dispatcher
-octoflow | ... msg="Starting service" service=s3
+ingest  | ingest: listening on 127.0.0.1:8190
+serve   | serve: listening on 127.0.0.1:8191
 ```
-
-Keep this terminal open. Everything below happens in a second
-`nix develop` shell.
 
 ## 3. Send a delivery
 
-GitHub signs every delivery with the webhook secret. The test script
-does the same:
+In a second shell, also in `nix develop`:
 
 ```bash
-WEBHOOK_SECRET=change-me ./scripts/test-webhook.sh
+./scripts/test-webhook.sh
 ```
 
-Expected output ends with:
+The script signs a sample `pull_request` event with `WEBHOOK_SECRET` and
+posts it to the receiver, as GitHub would. The receiver answers
+`stored`. Send it two or three times: each run has a new delivery id.
 
-```
-{"status":"ok","delivery_id":"test-1762012345"}
-HTTP Status: 200
-```
-
-The 200 means JetStream stored the event. Try it without the secret to
-see the receiver refuse it:
+## 4. Read it as a stream
 
 ```bash
-WEBHOOK_SECRET=wrong ./scripts/test-webhook.sh
-```
-
-```
-Invalid signature
-HTTP Status: 401
-```
-
-## 4. Find the event in NATS
-
-The event went into the stream under its organization subject. The
-dispatcher then copied it to the repository, user and pull request
-subjects:
-
-```bash
-nats stream info GITHUB_EVENTS_RAW | grep -E 'Messages|Subjects'
-nats consumer info GITHUB_EVENTS_RAW event-dispatcher | grep -E 'Pending|Delivered'
-```
-
-The stream holds 4 messages for the one delivery: the primary event plus
-copies for repo 111, user 2 and pull request 7. Subscribe to the pull
-request and send the delivery again:
-
-```bash
-nats sub "github.events.pr.111.>" &
-WEBHOOK_SECRET=change-me ./scripts/test-webhook.sh
-```
-
-The subscription prints the copy on `github.events.pr.111.7.pull_request`.
-Stop it with `kill %1`.
-
-## 5. Read it over SSE
-
-The SSE server replays the last events of any route and then streams new
-ones:
-
-```bash
-curl -N 'http://localhost:8080/events/repo/111?last=5'
+curl -N 'http://127.0.0.1:8191/events?last=5'
 ```
 
 ```
 retry: 5000
 
 event: connected
-data: {"status":"connected","stream_id":"repo-111","subjects":"github.events.repo.111.>"}
+data: {"after":0,"status":"connected","stream_id":"events"}
 
-id: 2
-data: {"id":"test-...","event":"pull_request","action":"opened",...}
+id: 1
+data: {"id":"test-1796000000","event":"pull_request","action":"opened", ...
 ```
 
-The `id` is the JetStream sequence. A browser sends it back as
-`Last-Event-ID` when it reconnects, and the stream resumes after it.
-Stop curl with Ctrl-C, then open http://localhost:8080 to see the same
-stream in the dashboard.
+The connection stays open. Run the script again in the other shell and
+the event appears at once. Stop `curl` with Ctrl-C.
 
-## 6. See the archive being written
-
-The s3 service batches events and uploads a Parquet file every 1000
-events or one hour (`S3_BATCH_TIMEOUT`), and when it stops. Stop hivemind with Ctrl-C in
-the first terminal and look for:
-
-```
-s3 | ... msg="Uploaded batch to S3" event_count=2 bucket=octoflow key=github-events/2026/11/01/1762012400000000000.parquet
-```
-
-The file is in `.data/s3/octoflow/github-events/<year>/<month>/<day>/`.
-[Query the Parquet archive](../how-to/query-the-parquet-archive.md)
-shows how to read it with DuckDB.
-
-## 7. Run a consumer
-
-Start `make run` again, then run the example that prints pull request
-activity for repository 111:
+The same event is on the route of its repository, of its user and of its
+pull request:
 
 ```bash
-REPO_ID=111 go run ./examples/pr-monitor
+curl -N 'http://127.0.0.1:8191/events/repo/test-org/test-repo?payload=none'
+curl -N 'http://127.0.0.1:8191/events/pr/111/7?payload=none'
 ```
 
-In another shell, send the delivery once more:
+## 5. Go on where you stopped
+
+Each event has an `id`. Send the last one that you have, and the stream
+goes on after it:
 
 ```bash
-WEBHOOK_SECRET=change-me ./scripts/test-webhook.sh
+curl -N -H 'Last-Event-ID: 1' 'http://127.0.0.1:8191/events?payload=none'
 ```
 
-The consumer prints:
+This is how a consumer loses no event across a restart; see
+[Write a consumer](../how-to/write-a-consumer.md).
+
+## 6. Read it as a feed
+
+```bash
+curl 'http://127.0.0.1:8191/feed/pr/test-org/test-repo/7'
+```
+
+An Atom document with one entry for each event:
+`PR #7 opened by test-user: Test PR`. A feed reader can follow it. See
+[Atom feeds](../reference/feeds.md).
+
+## 7. Read it as a file
+
+The receiver packs its log into a Parquet file every five minutes, and
+the backup uploads that file. Wait for the line of the backup in the
+hivemind output, then:
+
+```bash
+ls .data/octoflow/parquet/
+duckdb -c "select id, event, action, repository, received_at from '.data/octoflow/parquet/*.parquet'"
+```
+
+The same file is in the local bucket, under `github-events/`. One file
+per day for a public dataset comes from `compact`:
+
+```bash
+cargo run --manifest-path rs/Cargo.toml -- compact --day "$(date -u +%F)"
+```
+
+See [Query the Parquet files](../how-to/query-the-parquet-archive.md).
+
+## 8. Open the landing page
+
+Open `web/index.html` in a browser with the address of the reader:
 
 ```
-PR #7 opened: Test PR by @test-user
+file:///path/to/octoflow/web/index.html?sse=http://127.0.0.1:8191
 ```
 
-It subscribes to `github.events.pr.111.*.*` with a durable consumer, so
-it picks up where it left off after a restart. Its source is 100 lines;
-[Write a consumer](../how-to/write-a-consumer.md) walks through them.
+It shows the events live, and gives the stream and feed address of each
+organization, repository, user and pull request.
 
 ## Where to go next
 
-- Point a real organization at your receiver: [Configure the GitHub
-  webhook](../how-to/configure-github-webhook.md).
-- Put it on a server: [Deploy on NixOS](../how-to/deploy-on-nixos.md).
-- Understand what you just saw: [Architecture](../explanation/architecture.md).
+- [Configure the GitHub webhook](../how-to/configure-github-webhook.md)
+  to get real events.
+- [Deploy on NixOS](../how-to/deploy-on-nixos.md).
+- [Architecture](../explanation/architecture.md) to see how the parts
+  fit.
