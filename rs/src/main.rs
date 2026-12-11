@@ -658,7 +658,15 @@ fn main() -> Result<()> {
                         Some(daily.as_str()),
                     )
                 });
-            runtime()?.block_on(admin::wipe(&data_dir, target, &selector, dry_run))
+            let place = match &bucket.bucket {
+                Some(name) => format!(
+                    "{name} at {}",
+                    archive::endpoint(bucket.endpoint.as_deref())
+                        .unwrap_or_else(|| bucket.region.clone())
+                ),
+                None => "the disk only".to_string(),
+            };
+            runtime()?.block_on(admin::wipe(&data_dir, &place, target, &selector, dry_run))
         }
         Command::Compare {
             data_dir,

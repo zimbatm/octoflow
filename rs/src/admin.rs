@@ -87,9 +87,16 @@ pub async fn days_to_compact(store: &dyn ObjectStore, daily: &str) -> Vec<NaiveD
 
 /// Writes `{daily}/{day}.parquet` for each day from the packed files on
 /// the disk: every event received on that UTC day, sorted by time and
-/// then id, each id once. A second run writes the same file. A day that
-/// has no event has no file: one that is there is removed, because a
-/// wipe may have taken its last event.
+/// then id, each id once. A second run writes the same file.
+///
+/// It only adds. It takes no file away, and it does not put a file in
+/// the place of one that has an event which the new file does not have:
+/// the bucket can have daily files of a time whose packed files the
+/// retention took, or of another receiver before this one.
+///
+/// The events that are still in the log are a part of their day: a run
+/// right after a start, with segments that are not packed yet, writes a
+/// whole day too.
 pub async fn compact(
     data: &Path,
     store: &dyn ObjectStore,
@@ -98,7 +105,30 @@ pub async fn compact(
     dry_run: bool,
 ) -> Result<()> {
     let _lock = lock(data)?;
+    // the disk can still have events that the wipe is to take out
+    if wipe_pending(data) && !dry_run {
+        bail!("a wipe began and did not end: run it again first");
+    }
     compact_locked(data, store, daily, days, dry_run).await
+}
+
+/// The ids of the daily file that the bucket has for a day; `None` when
+/// it has none.
+async fn daily_ids(
+    data: &Path,
+    store: &dyn ObjectStore,
+    key: &Key,
+) -> Result<Option<HashSet<String>>> {
+    let body = match store.get(key).await {
+        Ok(got) => got.bytes().await?,
+        Err(object_store::Error::NotFound { .. }) => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("read {key}")),
+    };
+    let tmp = wal::state_dir(data).join(".daily-before.parquet");
+    fs::write(&tmp, &body)?;
+    let ids = pack::read_ids(&tmp);
+    fs::remove_file(&tmp)?;
+    Ok(Some(ids?.into_iter().map(|r| r.0).collect()))
 }
 
 async fn compact_locked(
@@ -108,9 +138,41 @@ async fn compact_locked(
     days: &[NaiveDate],
     dry_run: bool,
 ) -> Result<()> {
+    // The log before the files: a segment that is packed between the two
+    // looks is then in the files, and its events are here twice, which
+    // the ids take care of. The other order could miss it.
+    let wanted = |ms: i64| {
+        days.iter()
+            .any(|d| ms >= day_start(*d) && ms < day_start(*d + chrono::Days::new(1)))
+    };
+    let mut segments = Vec::new();
+    for (first, path) in wal::list_segments(data)? {
+        match wal::read_segment(&path) {
+            Ok(segment) => segments.push((
+                first,
+                segment
+                    .events
+                    .into_iter()
+                    .filter(|e| wanted(e.received_at_ms))
+                    .collect::<Vec<_>>(),
+            )),
+            // packed and removed since the listing
+            Err(_) if !path.exists() => {}
+            Err(e) => return Err(e),
+        }
+    }
     // the time of the first and the last row of each file
     let mut spans = Vec::new();
-    for (_, _, path) in wal::list_parquet(data)? {
+    let packed = wal::list_parquet(data)?;
+    // A segment that has its file is not read: the file is the truth.
+    // The packer can leave such a segment for a time, and a wipe changes
+    // the file only.
+    let in_log: Vec<Event> = segments
+        .into_iter()
+        .filter(|(first, _)| !packed.iter().any(|(a, b, _)| a <= first && first <= b))
+        .flat_map(|(_, events)| events)
+        .collect();
+    for (_, _, path) in packed {
         let ids = pack::read_ids(&path)?;
         if let (Some(first), Some(last)) = (ids.first(), ids.last()) {
             spans.push((path, first.1, last.1));
@@ -118,6 +180,7 @@ async fn compact_locked(
     }
     for day in days {
         let (from, to) = (day_start(*day), day_start(*day + chrono::Days::new(1)));
+        let key = daily_key(daily, *day);
         let tmp = wal::state_dir(data).join(format!(".daily-{day}.parquet"));
         let mut writer = pack::DailyWriter::create(&tmp)?;
         let mut seen = HashSet::new();
@@ -155,17 +218,31 @@ async fn compact_locked(
                 group = rest;
             }
         }
+        // the events of the log came after those of every file
+        for e in &in_log {
+            if e.received_at_ms < from || e.received_at_ms >= to {
+                continue;
+            }
+            if !seen.insert(e.id.clone()) {
+                duplicates += 1;
+                continue;
+            }
+            let fields = extract(&e.event, &e.payload).unwrap_or_default();
+            group.push((e.clone(), fields));
+        }
         group.sort_by(|a, b| (a.0.received_at_ms, &a.0.id).cmp(&(b.0.received_at_ms, &b.0.id)));
         writer.group(&group)?;
         let rows = writer.finish()?;
-        let key = daily_key(daily, *day);
-        let state = if dry_run {
+        let state = if rows == 0 {
+            "none"
+        } else if daily_ids(data, store, &key)
+            .await?
+            .is_some_and(|before| !before.is_subset(&seen))
+        {
+            // the disk does not have all of that day any more, or never had
+            "skipped"
+        } else if dry_run {
             "dry-run"
-        } else if rows == 0 {
-            match store.delete(&key).await {
-                Ok(()) | Err(object_store::Error::NotFound { .. }) => "none",
-                Err(e) => return Err(e).with_context(|| format!("remove {key}")),
-            }
         } else {
             store
                 .put(&key, fs::read(&tmp)?.into())
@@ -176,6 +253,71 @@ async fn compact_locked(
         fs::remove_file(&tmp)?;
         println!("compact {day}: files={files} events={rows} duplicates={duplicates} daily={state} key={key}");
     }
+    Ok(())
+}
+
+/// Takes the selected events out of the daily file of a day, in the
+/// bucket itself: the file is read, and written again without them. It
+/// does not need the packed files of the day, which the disk can have
+/// lost or have only in part. A file with no event left is removed.
+async fn wipe_daily(
+    data: &Path,
+    store: &dyn ObjectStore,
+    daily: &str,
+    day: NaiveDate,
+    selector: &Selector,
+) -> Result<()> {
+    let key = daily_key(daily, day);
+    let body = match store.get(&key).await {
+        Ok(got) => got.bytes().await?,
+        Err(object_store::Error::NotFound { .. }) => return Ok(()),
+        Err(e) => return Err(e).with_context(|| format!("read {key}")),
+    };
+    let before = wal::state_dir(data).join(format!(".daily-{day}.before.parquet"));
+    let after = wal::state_dir(data).join(format!(".daily-{day}.parquet"));
+    fs::write(&before, &body)?;
+    drop(body);
+    let mut writer = pack::DailyWriter::create(&after)?;
+    let mut group: Vec<(Event, Fields)> = Vec::new();
+    let (mut bytes, mut taken) = (0usize, 0usize);
+    let kept = (|| {
+        pack::scan(&before, None, &mut |_, e, f| {
+            if selector.matches(&e) {
+                taken += 1;
+                return Ok(());
+            }
+            bytes += e.payload.len();
+            group.push((e, f));
+            // the file is in order: its row groups stay about as they were
+            if bytes >= 64 << 20 {
+                writer.group(&group)?;
+                group.clear();
+                bytes = 0;
+            }
+            Ok(())
+        })?;
+        writer.group(&group)?;
+        writer.finish()
+    })();
+    fs::remove_file(&before)?;
+    let kept = kept?;
+    if taken == 0 {
+        fs::remove_file(&after)?;
+        return Ok(());
+    }
+    if kept == 0 {
+        store
+            .delete(&key)
+            .await
+            .with_context(|| format!("remove {key}"))?;
+    } else {
+        store
+            .put(&key, fs::read(&after)?.into())
+            .await
+            .with_context(|| format!("upload {key}"))?;
+    }
+    fs::remove_file(&after)?;
+    println!("wipe: {taken} events out of {key}, {kept} left");
     Ok(())
 }
 
@@ -210,12 +352,10 @@ pub async fn restore(
         let Some((first, last)) = wal::parse_parquet_name(name) else {
             continue;
         };
-        // {prefix}/{YYYY}/{MM}/{DD}/{name}
-        let day = key
-            .strip_prefix(&format!("{prefix}/"))
-            .and_then(|k| k.get(..10))
-            .and_then(|d| NaiveDate::parse_from_str(d, "%Y/%m/%d").ok());
-        if local.contains(&first) || from.is_some_and(|f| day.is_some_and(|d| d < f)) {
+        let Some(day) = day_in_archive(prefix, &key) else {
+            continue;
+        };
+        if local.contains(&first) || from.is_some_and(|f| day < f) {
             continue;
         }
         got += 1;
@@ -249,7 +389,7 @@ pub async fn restore(
 }
 
 /// What a wipe removes. Every selector that is given must match.
-#[derive(Default)]
+#[derive(Default, Debug)]
 pub struct Selector {
     pub ids: Vec<String>,
     pub events: Vec<String>,
@@ -307,28 +447,83 @@ fn owed_days_path(data: &Path) -> PathBuf {
     wal::state_dir(data).join("wipe.days")
 }
 
-fn read_owed_days(data: &Path) -> Result<BTreeSet<NaiveDate>> {
-    let text = match fs::read_to_string(owed_days_path(data)) {
+/// The day in the key of a packed object, `{prefix}/YYYY/MM/DD/{file}`.
+/// `None` for another key below the prefix: it is not of this archive,
+/// for example a file of an archive with a longer prefix.
+fn day_in_archive(prefix: &str, key: &str) -> Option<NaiveDate> {
+    // as the keys are written: the library escapes some characters
+    let rest = key
+        .strip_prefix(Key::from(prefix).as_ref())?
+        .strip_prefix('/')?;
+    let (day, name) = (rest.get(..10)?, rest.get(10..)?.strip_prefix('/')?);
+    let shape = day.bytes().enumerate().all(|(i, b)| match i {
+        4 | 7 => b == b'/',
+        _ => b.is_ascii_digit(),
+    });
+    if !shape || name.is_empty() || name.contains('/') {
+        return None;
+    }
+    NaiveDate::parse_from_str(day, "%Y/%m/%d").ok()
+}
+
+/// Whether a wipe began and did not end. The backup waits then: the
+/// second run of the wipe needs the files, and a file that the wipe did
+/// not change yet would go over its object in the bucket.
+pub fn wipe_pending(data: &Path) -> bool {
+    owed_days_path(data).exists()
+}
+
+fn read_days(path: &Path) -> Result<BTreeSet<NaiveDate>> {
+    let text = match fs::read_to_string(path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeSet::new()),
-        // not "nothing is owed": the days would be forgotten
-        Err(e) => return Err(e).context("read the days that a wipe owes"),
+        // not "no day": the days would be forgotten
+        Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
     };
     text.lines()
-        .map(|l| NaiveDate::parse_from_str(l, "%Y-%m-%d").context("a day that a wipe owes"))
+        .filter(|l| !l.starts_with("wipe "))
+        .map(|l| {
+            NaiveDate::parse_from_str(l, "%Y-%m-%d")
+                .with_context(|| format!("a day in {}", path.display()))
+        })
         .collect()
+}
+
+/// What the wipe that began is: its selector and where it works. The
+/// first line of its file. `None` for no wipe, and an empty text for the
+/// file of a version that did not write it.
+fn read_owed_wipe(data: &Path) -> Result<Option<String>> {
+    match fs::read_to_string(owed_days_path(data)) {
+        Ok(text) => Ok(Some(
+            text.lines()
+                .next()
+                .and_then(|l| l.strip_prefix("wipe "))
+                .unwrap_or_default()
+                .to_string(),
+        )),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).context("read the wipe that began"),
+    }
+}
+
+fn read_owed_days(data: &Path) -> Result<BTreeSet<NaiveDate>> {
+    read_days(&owed_days_path(data))
 }
 
 /// Whole or not at all: a file that is cut in the middle would lose the
 /// days of the files that are wiped already.
-fn write_owed_days(data: &Path, days: &BTreeSet<NaiveDate>) -> Result<()> {
-    let text: String = days.iter().map(|d| format!("{d}\n")).collect();
-    let path = owed_days_path(data);
+fn write_owed_days(data: &Path, wipe: &str, days: &BTreeSet<NaiveDate>) -> Result<()> {
+    let mut text = format!("wipe {wipe}\n");
+    text.extend(days.iter().map(|d| format!("{d}\n")));
+    write_text(data, &owed_days_path(data), &text)
+}
+
+fn write_text(data: &Path, path: &Path, text: &str) -> Result<()> {
     let tmp = path.with_extension("tmp");
     let mut file = fs::File::create(&tmp)?;
     file.write_all(text.as_bytes())?;
     file.sync_all()?;
-    fs::rename(&tmp, &path)?;
+    fs::rename(&tmp, path)?;
     fs::File::open(wal::state_dir(data))?.sync_all()?;
     Ok(())
 }
@@ -363,8 +558,12 @@ fn waiting_in_segments(data: &Path, selector: &Selector) -> Result<Vec<(PathBuf,
 ///
 /// It finds the events that are on the disk. For an event that only the
 /// bucket still has, restore its files first.
+///
+/// `place` names the bucket for the file of a pending wipe: its name and
+/// its endpoint.
 pub async fn wipe(
     data: &Path,
+    place: &str,
     bucket: Option<(&dyn ObjectStore, &str, Option<&str>)>,
     selector: &Selector,
     dry_run: bool,
@@ -373,17 +572,32 @@ pub async fn wipe(
         bail!("a wipe needs a selector: --id, --event, --repo, --org, --user, --pr, --issue or --from");
     }
     let _lock = lock(data)?;
-    // The segments before the files: a segment that is packed between
-    // the two looks is then in the files. The other order would miss it.
-    let before = waiting_in_segments(data, selector)?;
+    // A wipe that began and did not end is run again as it was: the
+    // days whose daily files it still owes are in its file, and another
+    // wipe would take them out without the events of that one.
+    let this = format!(
+        "{selector:?} in {place:?} {:?}",
+        bucket.map(|(_, prefix, daily)| (prefix, daily))
+    )
+    .replace('\n', " ");
+    if let Some(began) = read_owed_wipe(data)? {
+        if began.is_empty() && !dry_run {
+            bail!("a wipe of an older version began and did not end, and its file does not say which one: run it again with that version first");
+        }
+        if began != this && !dry_run {
+            bail!("a wipe began and did not end: run it again first, with the same selector and the same bucket settings. It was: {began}");
+        }
+    }
     let dir = wal::parquet_dir(data);
     let (mut wiped, mut files) = (0, 0);
     let mut days = read_owed_days(data)?;
+    let mut listed = HashSet::new();
     // every object of the bucket by its file name: an older version
     // named the object of a file by the day it was packed, and such a
     // copy under another day must go too
     let mut objects: Option<HashMap<String, Vec<Key>>> = None;
     for (first, _, path) in wal::list_parquet(data)? {
+        listed.insert(first);
         let rows = pack::read_file(&path, first)?;
         let hits: HashSet<usize> = (0..rows.len())
             .filter(|i| selector.matches(&rows[*i].0))
@@ -396,8 +610,26 @@ pub async fn wipe(
         if dry_run {
             continue;
         }
+        // Before the wipe is pending: a bucket that refuses the wipe has
+        // changed nothing, and leaves nothing to finish.
+        if let (Some((store, prefix, _)), None) = (bucket, &objects) {
+            let listed: Vec<_> = store
+                .list(Some(&Key::from(prefix)))
+                .try_collect()
+                .await
+                .context("list the bucket")?;
+            let mut by_name: HashMap<String, Vec<Key>> = HashMap::new();
+            for object in listed {
+                if day_in_archive(prefix, object.location.as_ref()).is_none() {
+                    continue;
+                }
+                let name = object.location.filename().unwrap_or_default().to_string();
+                by_name.entry(name).or_default().push(object.location);
+            }
+            objects = Some(by_name);
+        }
         days.extend(hits.iter().map(|i| day_of(rows[*i].0.received_at_ms)));
-        write_owed_days(data, &days)?;
+        write_owed_days(data, &this, &days)?;
         let events: Vec<Event> = rows
             .iter()
             .enumerate()
@@ -414,19 +646,6 @@ pub async fn wipe(
         let (tmp, named) = writer.finish_unnamed()?.context("a file with no row")?;
         if let Some((store, prefix, _)) = bucket {
             let in_bucket = async {
-                if objects.is_none() {
-                    let listed: Vec<_> = store
-                        .list(Some(&Key::from(prefix)))
-                        .try_collect()
-                        .await
-                        .context("list the bucket")?;
-                    let mut by_name: HashMap<String, Vec<Key>> = HashMap::new();
-                    for object in listed {
-                        let name = object.location.filename().unwrap_or_default().to_string();
-                        by_name.entry(name).or_default().push(object.location);
-                    }
-                    objects = Some(by_name);
-                }
                 // the name of the object comes from the first row, which
                 // a wipe does not change
                 let key = archive::key_of(&path, prefix)?;
@@ -470,35 +689,64 @@ pub async fn wipe(
         return Ok(());
     }
     if let Some((store, _, Some(daily))) = bucket {
-        if !days.is_empty() {
-            let list: Vec<NaiveDate> = days.iter().copied().collect();
-            compact_locked(data, store, daily, &list, false).await?;
+        for day in &days {
+            wipe_daily(data, store, daily, *day, selector).await?;
         }
     }
-    // every daily file is written again: nothing is owed
+    // A delivery can come while the wipe runs. It is in the log, or in a
+    // file that was packed after the files were listed. The log before
+    // the files: a segment that is packed between the two looks is then
+    // in the files.
+    let in_log: usize = waiting_in_segments(data, selector)?
+        .iter()
+        .map(|(_, matches)| matches)
+        .sum();
+    let mut in_new_files = 0;
+    for (first, _, path) in wal::list_parquet(data)? {
+        if !listed.contains(&first) {
+            let rows = pack::read_file(&path, first)?;
+            in_new_files += rows.iter().filter(|r| selector.matches(&r.0)).count();
+        }
+    }
+    if in_log + in_new_files > 0 {
+        // pending until the second run: the daily job and the backup
+        // would make these events public meanwhile
+        write_owed_days(data, &this, &days)?;
+        bail!("more events came during the wipe, {in_log} in the log and {in_new_files} in a new packed file: run the wipe again in some minutes. The backup and the daily job wait for it");
+    }
     match fs::remove_file(owed_days_path(data)) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
         _ => {}
     }
-    // A second look at the segments: a delivery can come while the wipe
-    // runs. And a segment that had a match and is gone was packed after
-    // the files were listed: its file was not looked at.
-    let after = waiting_in_segments(data, selector)?;
-    let packed_meanwhile: usize = before
-        .iter()
-        .filter(|(path, _)| !after.iter().any(|(p, _)| p == path))
-        .map(|(_, matches)| matches)
-        .sum();
-    let waiting = packed_meanwhile + after.iter().map(|(_, matches)| matches).sum::<usize>();
-    if waiting > 0 {
-        bail!("{waiting} more events were in a log segment during the wipe: run the wipe again in some minutes");
-    }
+    // a power loss must not bring the file back
+    fs::File::open(wal::state_dir(data))?.sync_all()?;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_key_with_the_day_layout_is_of_the_archive() {
+        let day = NaiveDate::from_ymd_opt(2026, 12, 1);
+        assert_eq!(day_in_archive("events", "events/2026/12/01/a.parquet"), day);
+        assert_eq!(day_in_archive("a/b", "a/b/2026/12/01/a.parquet"), day);
+        let escaped = Key::from("ev#1/2026/12/01/a.parquet");
+        assert_eq!(day_in_archive("ev#1", escaped.as_ref()), day);
+        for other in [
+            "events/staging/2026/12/01/a.parquet",
+            "events/manual/export/backup/a.parquet",
+            "events/2026/12/1/a.parquet",
+            "events/+026/12/01/a.parquet",
+            "events/2026/13/01/a.parquet",
+            "events/2026/12/01/",
+            "events/2026/12/01/x/a.parquet",
+            "events-2/2026/12/01/a.parquet",
+        ] {
+            assert_eq!(day_in_archive("events", other), None, "{other}");
+        }
+    }
     use crate::wal::{rotated, sample, Writer};
     use object_store::memory::InMemory;
 
@@ -572,6 +820,141 @@ mod tests {
         assert_eq!(keys(&store).await.len(), 1);
     }
 
+    async fn ids_of(store: &InMemory, dir: &Path, day: NaiveDate) -> Vec<String> {
+        let got = store.get(&daily_key("daily", day)).await.unwrap();
+        let copy = dir.join("daily-copy.parquet");
+        fs::write(&copy, got.bytes().await.unwrap()).unwrap();
+        let ids = pack::read_ids(&copy).unwrap();
+        ids.into_iter().map(|r| r.0).collect()
+    }
+
+    #[tokio::test]
+    async fn the_daily_job_only_adds_to_what_the_bucket_has() {
+        let dir = tempfile::tempdir().unwrap();
+        let day = NaiveDate::from_ymd_opt(2026, 12, 6).unwrap();
+        let (t, a_day) = (day_start(day), 86_400_000);
+        let days = [
+            NaiveDate::from_ymd_opt(2026, 11, 1).unwrap(),
+            day,
+            day + chrono::Days::new(1),
+            day + chrono::Days::new(2),
+        ];
+        let mut w = Writer::open(dir.path()).unwrap();
+        for (n, ms, id) in [
+            (0, t + 10, "d6-a"),
+            (1, t + 20, "d6-b"),
+            (2, t + a_day + 5, "d7-a"),
+            (3, t + a_day + 6, "d7-b"),
+            (4, t + 2 * a_day + 5, "d8-a"),
+        ] {
+            w.append(at(n, ms, id)).unwrap();
+            let seg = rotated(&mut w);
+            pack::pack_segment(dir.path(), &seg).unwrap();
+        }
+        let store = InMemory::new();
+        compact(dir.path(), &store, "daily", &days, false)
+            .await
+            .unwrap();
+        // a day with no event has no file
+        assert_eq!(keys(&store).await.len(), 3);
+
+        // The retention takes the first three files: the disk has no
+        // event of day 6 and a part of day 7. Day 8 gets one more event.
+        for (first, _, path) in wal::list_parquet(dir.path()).unwrap() {
+            if first <= 3 {
+                fs::remove_file(path).unwrap();
+            }
+        }
+        w.append(at(5, t + 2 * a_day + 9, "d8-b")).unwrap();
+        let seg = rotated(&mut w);
+        pack::pack_segment(dir.path(), &seg).unwrap();
+        compact(dir.path(), &store, "daily", &days, false)
+            .await
+            .unwrap();
+        // no file is taken away, and none loses an event
+        assert_eq!(keys(&store).await.len(), 3);
+        assert_eq!(ids_of(&store, dir.path(), days[1]).await, ["d6-a", "d6-b"]);
+        assert_eq!(ids_of(&store, dir.path(), days[2]).await, ["d7-a", "d7-b"]);
+        // the day that the disk has whole gets its new event
+        assert_eq!(ids_of(&store, dir.path(), days[3]).await, ["d8-a", "d8-b"]);
+
+        // The end of a day is still in the log, as after a start with
+        // segments to pack: it is a part of the day.
+        w.append(at(6, t + 3 * a_day - 1, "d8-last")).unwrap();
+        compact(dir.path(), &store, "daily", &days[3..], false)
+            .await
+            .unwrap();
+        assert_eq!(
+            ids_of(&store, dir.path(), days[3]).await,
+            ["d8-a", "d8-b", "d8-last"]
+        );
+        // packed since, the same file again
+        let seg = rotated(&mut w);
+        pack::pack_segment(dir.path(), &seg).unwrap();
+        compact(dir.path(), &store, "daily", &days[3..], false)
+            .await
+            .unwrap();
+        assert_eq!(
+            ids_of(&store, dir.path(), days[3]).await,
+            ["d8-a", "d8-b", "d8-last"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_wipe_takes_its_events_out_of_a_daily_file_that_the_disk_cannot_write_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let day = NaiveDate::from_ymd_opt(2026, 12, 6).unwrap();
+        let t = day_start(day);
+        let mut w = Writer::open(dir.path()).unwrap();
+        for (n, ms, id) in [
+            (0, t + 10, "early"),
+            (1, t + 20, "secret"),
+            (2, t + 30, "late"),
+        ] {
+            w.append(at(n, ms, id)).unwrap();
+            let seg = rotated(&mut w);
+            pack::pack_segment(dir.path(), &seg).unwrap();
+        }
+        let store = InMemory::new();
+        archive::pass(&archive_cfg(dir.path()), &store)
+            .await
+            .unwrap();
+        compact(dir.path(), &store, "daily", &[day], false)
+            .await
+            .unwrap();
+        // the retention takes the first file: the disk has a part of the day
+        let (_, _, first) = wal::list_parquet(dir.path()).unwrap().remove(0);
+        fs::remove_file(first).unwrap();
+
+        let selector = Selector {
+            ids: vec!["secret".into()],
+            ..Default::default()
+        };
+        wipe(
+            dir.path(),
+            "",
+            Some((&store, "events", Some("daily"))),
+            &selector,
+            false,
+        )
+        .await
+        .unwrap();
+        // the daily file lost the one event, and kept the event that the
+        // disk no longer has
+        assert_eq!(ids_of(&store, dir.path(), day).await, ["early", "late"]);
+        // a second run finds nothing and changes nothing
+        wipe(
+            dir.path(),
+            "",
+            Some((&store, "events", Some("daily"))),
+            &selector,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(ids_of(&store, dir.path(), day).await, ["early", "late"]);
+    }
+
     #[tokio::test]
     async fn a_wipe_blanks_the_rows_and_keeps_the_sequences() {
         let dir = tempfile::tempdir().unwrap();
@@ -601,6 +984,7 @@ mod tests {
         };
         wipe(
             dir.path(),
+            "",
             Some((&store, "events", Some("daily"))),
             &selector,
             true,
@@ -615,8 +999,15 @@ mod tests {
             "a dry run changes nothing"
         );
 
+        // the day has its daily file, with all six events
+        let day = day_of(sample(0).received_at_ms);
+        compact(dir.path(), &store, "daily", &[day], false)
+            .await
+            .unwrap();
+
         wipe(
             dir.path(),
+            "",
             Some((&store, "events", Some("daily"))),
             &selector,
             false,
@@ -656,10 +1047,25 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(object.as_ref(), fs::read(&file).unwrap().as_slice());
-        assert!(after.iter().any(|k| k.starts_with("daily/")));
+        let daily = store
+            .get(&daily_key("daily", day))
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        let copy = dir.path().join("daily-after.parquet");
+        fs::write(&copy, &daily).unwrap();
+        let ids: Vec<String> = pack::read_ids(&copy)
+            .unwrap()
+            .into_iter()
+            .map(|r| r.0)
+            .collect();
+        assert_eq!(ids.len(), 5, "{ids:?}");
+        assert!(!ids.contains(&"delivery-0".to_string()));
 
         let none = Selector::default();
-        assert!(wipe(dir.path(), None, &none, false).await.is_err());
+        assert!(wipe(dir.path(), "", None, &none, false).await.is_err());
     }
 
     fn archive_cfg(data: &Path) -> archive::Config {
@@ -704,6 +1110,7 @@ mod tests {
         let (_keep, down) = refusing();
         let failed = wipe(
             dir.path(),
+            "",
             Some((&down, "events", Some("daily"))),
             &selector,
             false,
@@ -719,9 +1126,45 @@ mod tests {
             wal::list_parquet(dir.path()).unwrap().len() == 1,
             "no half file is left"
         );
+        // The wipe that began is pending. The backup takes no file from
+        // the disk meanwhile, and no other wipe runs in its place: it
+        // would end the pending one without its events.
+        assert!(wipe_pending(dir.path()));
+        let other = Selector {
+            pr: Some(2),
+            ..Default::default()
+        };
+        let there = Some((&store as &dyn ObjectStore, "events", Some("daily")));
+        let refused = wipe(dir.path(), "", there, &other, false).await;
+        let said = refused.unwrap_err().to_string();
+        assert!(said.contains("a wipe began and did not end"), "{said}");
+        // nor the same one for the disk only, for another prefix or for
+        // another bucket
+        assert!(wipe(dir.path(), "other bucket", there, &selector, false)
+            .await
+            .is_err());
+        // and the backup waits
+        let mut more = Writer::open(dir.path()).unwrap();
+        more.append(sample(50)).unwrap();
+        let seg = rotated(&mut more);
+        pack::pack_segment(dir.path(), &seg).unwrap();
+        let sent = keys(&store).await.len();
+        archive::pass(&archive_cfg(dir.path()), &store)
+            .await
+            .unwrap();
+        assert_eq!(keys(&store).await.len(), sent);
+        assert!(wipe(dir.path(), "", None, &selector, false).await.is_err());
+        let elsewhere = Some((&store as &dyn ObjectStore, "other", Some("daily")));
+        assert!(wipe(dir.path(), "", elsewhere, &selector, false)
+            .await
+            .is_err());
+        // a dry run only looks
+        wipe(dir.path(), "", there, &other, true).await.unwrap();
+        assert!(wipe_pending(dir.path()));
 
         wipe(
             dir.path(),
+            "",
             Some((&store, "events", Some("daily"))),
             &selector,
             false,
@@ -737,6 +1180,20 @@ mod tests {
             1
         );
         assert!(read_owed_days(dir.path()).unwrap().is_empty());
+        assert!(!wipe_pending(dir.path()));
+        // with nothing pending, another wipe runs, and the backup too
+        wipe(dir.path(), "", there, &other, false).await.unwrap();
+        archive::pass(&archive_cfg(dir.path()), &store)
+            .await
+            .unwrap();
+        assert_eq!(keys(&store).await.len(), sent + 1);
+        // the file of a version that did not name its wipe
+        fs::write(owed_days_path(dir.path()), "2026-12-01\n").unwrap();
+        let said = wipe(dir.path(), "", there, &other, false)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(said.contains("older version"), "{said}");
     }
 
     #[tokio::test]
@@ -769,6 +1226,7 @@ mod tests {
         };
         wipe(
             dir.path(),
+            "",
             Some((&store, "events", Some("daily"))),
             &selector,
             false,
