@@ -19,5 +19,8 @@ pkgs.rustPlatform.buildRustPackage {
     pkgs.aws-lc
     pkgs.zstd
   ];
-  meta.mainProgram = "octoflow-rs";
+  meta = {
+    mainProgram = "octoflow-rs";
+    license = pkgs.lib.licenses.mit;
+  };
 }
