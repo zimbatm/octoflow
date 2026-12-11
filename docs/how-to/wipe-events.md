@@ -31,8 +31,8 @@ Every selector given must match. At least one is required.
 | `--event a,b` | event types |
 | `--repo ID` | a repository, by numeric id |
 | `--org ID` | an organization, by numeric id |
-| `--user ID` | every event that has the user in one of these places of its payload: the sender; the author, an assignee or a requested reviewer of the pull request or issue; the author of the comment or of the review; a member of the team, for a team event. This is more than the user route shows when the readers leave event types off that route (`DISPATCH_USER_SKIP_EVENTS`). A user that the payload names in another place, as the one that an `unassigned` event took off, is not found: select such an event with `--id` |
-| `--pr N`, `--issue N` | a pull request or an issue; combine with `--repo`. `--pr` takes the events of the pull request, the comments in its conversation, its review threads and the CI events that name it. A CI event that is on the route only by its head commit stays; select it with `--id` |
+| `--user ID` | every event that names the account in any place of its payload: an object with a `login` and that `id`. That is the sender, an author, an assignee, a reviewer, a member of a team, and also the owner of the repository. This is more than the user route shows. Count with `--dry-run` first |
+| `--pr N`, `--issue N` | a pull request or an issue; combine with `--repo`. `--issue` takes the events of the issue, its comments, and the events on its relations to other issues (dependencies, sub-issues). `--pr` takes the events of the pull request, the comments in its conversation, its review threads and the CI events that name it. A CI event that is on the route only by its head commit stays; select it with `--id` |
 | `--from DATE`, `--to DATE` | UTC days, inclusive, by `received_at`; `--to` needs `--from` |
 
 ## 3. Count first
@@ -112,7 +112,8 @@ in part:
 - A wipe finds the events that are on the disk. For an event that only
   the bucket still has, older than the retention, restore its days into
   an empty directory and run the wipe on that directory. Restore from
-  the day **before** the day of the event:
+  the day **before** the day of the event, or with no `--from` when the
+  receiver packs less often than the default (`OCTOFLOW_ROTATE_SECS`):
   [`restore --from`](restore-from-the-archive.md) takes the files by
   the day of their first event, and the first events of a day are in a
   file of the day before. Stop the daily timer and the backup of the host for that

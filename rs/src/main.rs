@@ -575,13 +575,19 @@ fn main() -> Result<()> {
             let store = bucket.open()?;
             let daily = bucket.daily()?;
             let runtime = runtime()?;
-            let days: Vec<chrono::NaiveDate> = match (day, from) {
-                (Some(day), _) => vec![day],
-                (None, Some(from)) => from.iter_days().take_while(|d| *d <= last).collect(),
-                // the timer: also the days that it missed
-                (None, None) => runtime.block_on(admin::days_to_compact(&store, &daily))?,
+            let days: Option<Vec<chrono::NaiveDate>> = match (day, from) {
+                (Some(day), _) => Some(vec![day]),
+                (None, Some(from)) => Some(from.iter_days().take_while(|d| *d <= last).collect()),
+                // the timer: yesterday, and the days that it missed
+                (None, None) => None,
             };
-            runtime.block_on(admin::compact(&data_dir, &store, &daily, &days, dry_run))
+            runtime.block_on(admin::compact(
+                &data_dir,
+                &store,
+                &daily,
+                days.as_deref(),
+                dry_run,
+            ))
         }
         Command::Import {
             data_dir,

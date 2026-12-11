@@ -70,7 +70,7 @@ fn daily_key(daily: &str, day: NaiveDate) -> Key {
 
 /// Yesterday, and the days of the week before it that have no daily
 /// file: a timer that missed some days catches up.
-pub async fn days_to_compact(store: &dyn ObjectStore, daily: &str) -> Result<Vec<NaiveDate>> {
+async fn days_to_compact(store: &dyn ObjectStore, daily: &str) -> Result<Vec<NaiveDate>> {
     let mut days = Vec::new();
     for back in (2..=7).rev() {
         let day = chrono::Utc::now().date_naive() - chrono::Days::new(back);
@@ -102,7 +102,7 @@ pub async fn compact(
     data: &Path,
     store: &dyn ObjectStore,
     daily: &str,
-    days: &[NaiveDate],
+    days: Option<&[NaiveDate]>,
     dry_run: bool,
 ) -> Result<()> {
     let _lock = lock(data)?;
@@ -110,6 +110,16 @@ pub async fn compact(
     if wipe_pending(data) && !dry_run {
         bail!("a wipe began and did not end: run it again first");
     }
+    // the days of the timer are chosen with the lock: a wipe before it
+    // can have removed a daily file
+    let chosen;
+    let days = match days {
+        Some(days) => days,
+        None => {
+            chosen = days_to_compact(store, daily).await?;
+            &chosen
+        }
+    };
     compact_locked(data, store, daily, days, dry_run).await
 }
 
@@ -420,6 +430,44 @@ fn pr_beside(kind: &str, payload: &[u8]) -> Option<u64> {
     holder.get("number")?.as_u64()
 }
 
+/// Whether the payload has the account in any place: an object with a
+/// `login` and this `id`. More than the user routes of the readers: a
+/// wipe for a person must not leave an event that names them.
+fn names_account(payload: &[u8], id: u64) -> bool {
+    fn within(v: &serde_json::Value, id: u64) -> bool {
+        match v {
+            serde_json::Value::Object(o) => {
+                (o.get("login").is_some_and(|l| l.is_string())
+                    && o.get("id").and_then(|i| i.as_u64()) == Some(id))
+                    || o.values().any(|v| within(v, id))
+            }
+            serde_json::Value::Array(a) => a.iter().any(|v| within(v, id)),
+            _ => false,
+        }
+    }
+    serde_json::from_slice(payload).is_ok_and(|v| within(&v, id))
+}
+
+/// An event on the relations of issues (`issue_dependencies`,
+/// `sub_issues` and their kind) that has the issue as one of its two
+/// sides. An issue of another repository with the same number is not it.
+fn issue_beside(kind: &str, payload: &[u8], repository: &str, number: u64) -> bool {
+    if kind == "issue_comment" || !(kind.starts_with("issue_") || kind == "sub_issues") {
+        return false;
+    }
+    let Ok(serde_json::Value::Object(top)) = serde_json::from_slice(payload) else {
+        return false;
+    };
+    let here = format!("/repos/{repository}");
+    top.values().any(|side| {
+        side.get("number").and_then(|n| n.as_u64()) == Some(number)
+            && side
+                .get("repository_url")
+                .and_then(|u| u.as_str())
+                .is_none_or(|u| u.ends_with(&here))
+    })
+}
+
 impl Selector {
     pub fn is_empty(&self) -> bool {
         self.ids.is_empty()
@@ -444,15 +492,18 @@ impl Selector {
             && (self.events.is_empty() || self.events.iter().any(|t| t == kind))
             && self.repo.as_ref().is_none_or(|r| *r == f.repository_id)
             && self.org.as_ref().is_none_or(|o| *o == f.organization_id)
-            && self.user.is_none_or(|u| f.users.contains(&u))
+            && self
+                .user
+                .is_none_or(|u| f.users.contains(&u) || names_account(&e.payload, u))
             && self.pr.is_none_or(|n| {
                 (is_pr_type(kind) && f.number == n)
                     || f.prs.contains(&(n as u32))
                     || pr_beside(kind, &e.payload) == Some(n)
             })
-            && self
-                .issue
-                .is_none_or(|n| is_issue_type(kind) && f.number == n)
+            && self.issue.is_none_or(|n| {
+                (is_issue_type(kind) && f.number == n)
+                    || issue_beside(kind, &e.payload, &f.repository, n)
+            })
             && self.from.is_none_or(|d| e.received_at_ms >= day_start(d))
             && self.from.is_none_or(|from| {
                 e.received_at_ms < day_start(self.to.unwrap_or(from) + chrono::Days::new(1))
@@ -734,6 +785,9 @@ pub async fn wipe(
         write_owed_days(data, &this, &days)?;
         bail!("more events came during the wipe, {in_log} in the log and {in_new_files} in a new packed file: run the wipe again in some minutes. The backup and the daily job wait for it");
     }
+    // The files that this run or one before it gave their names: a
+    // power loss must not bring an old file back after the wipe ended.
+    fs::File::open(&dir)?.sync_all()?;
     match fs::remove_file(owed_days_path(data)) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
         _ => {}
@@ -762,6 +816,23 @@ mod tests {
         assert!(pr.matches(&event("issue_comment", comment)));
         let thread = r#"{"pull_request":{"number":7},"thread":{}}"#;
         assert!(pr.matches(&event("pull_request_review_thread", thread)));
+        let author = Selector {
+            user: Some(99),
+            ..Default::default()
+        };
+        let named = r#"{"pull_request":{"number":7,"user":{"login":"a","id":99}},"thread":{}}"#;
+        assert!(author.matches(&event("pull_request_review_thread", named)));
+        // an id that is not of an account
+        let not = r#"{"pull_request":{"number":7,"id":99},"thread":{"id":99}}"#;
+        assert!(!author.matches(&event("pull_request_review_thread", not)));
+        let issue7 = Selector {
+            issue: Some(7),
+            ..Default::default()
+        };
+        let blocked = r#"{"action":"blocked_by_added","blocked_issue":{"number":7,"repository_url":"https://api.github.com/repos/o/r"},"blocking_issue":{"number":9},"repository":{"id":1,"full_name":"o/r"}}"#;
+        assert!(issue7.matches(&event("issue_dependencies", blocked)));
+        let elsewhere = r#"{"blocked_issue":{"number":8},"blocking_issue":{"number":7,"repository_url":"https://api.github.com/repos/o/other"},"repository":{"id":1,"full_name":"o/r"}}"#;
+        assert!(!issue7.matches(&event("issue_dependencies", elsewhere)));
         // a comment of an issue with that number is not of the pull request
         let issue = r#"{"issue":{"number":7},"comment":{"body":"x"}}"#;
         assert!(!pr.matches(&event("issue_comment", issue)));
@@ -829,7 +900,7 @@ mod tests {
         pack::pack_segment(dir.path(), &seg).unwrap();
 
         let store = InMemory::new();
-        compact(dir.path(), &store, "daily", &[day], false)
+        compact(dir.path(), &store, "daily", Some(&[day]), false)
             .await
             .unwrap();
         assert_eq!(keys(&store).await, vec!["daily/2026-12-06.parquet"]);
@@ -854,7 +925,7 @@ mod tests {
             dir.path(),
             &store,
             "daily",
-            &[day - chrono::Days::new(5)],
+            Some(&[day - chrono::Days::new(5)]),
             false,
         )
         .await
@@ -894,7 +965,7 @@ mod tests {
             pack::pack_segment(dir.path(), &seg).unwrap();
         }
         let store = InMemory::new();
-        compact(dir.path(), &store, "daily", &days, false)
+        compact(dir.path(), &store, "daily", Some(&days), false)
             .await
             .unwrap();
         // a day with no event has no file
@@ -910,7 +981,7 @@ mod tests {
         w.append(at(5, t + 2 * a_day + 9, "d8-b")).unwrap();
         let seg = rotated(&mut w);
         pack::pack_segment(dir.path(), &seg).unwrap();
-        compact(dir.path(), &store, "daily", &days, false)
+        compact(dir.path(), &store, "daily", Some(&days), false)
             .await
             .unwrap();
         // no file is taken away, and none loses an event
@@ -923,7 +994,7 @@ mod tests {
         // The end of a day is still in the log, as after a start with
         // segments to pack: it is a part of the day.
         w.append(at(6, t + 3 * a_day - 1, "d8-last")).unwrap();
-        compact(dir.path(), &store, "daily", &days[3..], false)
+        compact(dir.path(), &store, "daily", Some(&days[3..]), false)
             .await
             .unwrap();
         assert_eq!(
@@ -933,7 +1004,7 @@ mod tests {
         // packed since, the same file again
         let seg = rotated(&mut w);
         pack::pack_segment(dir.path(), &seg).unwrap();
-        compact(dir.path(), &store, "daily", &days[3..], false)
+        compact(dir.path(), &store, "daily", Some(&days[3..]), false)
             .await
             .unwrap();
         assert_eq!(
@@ -961,7 +1032,7 @@ mod tests {
         archive::pass(&archive_cfg(dir.path()), &store)
             .await
             .unwrap();
-        compact(dir.path(), &store, "daily", &[day], false)
+        compact(dir.path(), &store, "daily", Some(&[day]), false)
             .await
             .unwrap();
         // the retention takes the first file: the disk has a part of the day
@@ -1043,7 +1114,7 @@ mod tests {
 
         // the day has its daily file, with all six events
         let day = day_of(sample(0).received_at_ms);
-        compact(dir.path(), &store, "daily", &[day], false)
+        compact(dir.path(), &store, "daily", Some(&[day]), false)
             .await
             .unwrap();
 
@@ -1250,7 +1321,7 @@ mod tests {
             .await
             .unwrap();
         let day = day_of(sample(0).received_at_ms);
-        compact(dir.path(), &store, "daily", &[day], false)
+        compact(dir.path(), &store, "daily", Some(&[day]), false)
             .await
             .unwrap();
         // a copy of the file under another day, as an older version named it
