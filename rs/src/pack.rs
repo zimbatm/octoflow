@@ -529,7 +529,8 @@ pub fn wiped(e: &Event) -> Event {
 }
 
 /// The file of one day for a public dataset: the columns of the daily
-/// file of the Go services, in their order, and nothing else.
+/// file that the Go services wrote before, in their order, and nothing
+/// else: the files of both are one series.
 pub struct DailyWriter {
     writer: ArrowWriter<File>,
     schema: SchemaRef,

@@ -32,18 +32,39 @@ struct Bucket {
     endpoint: Option<String>,
     #[arg(long, env = "AWS_REGION", default_value = "auto")]
     region: String,
-    #[arg(long, env = "S3_KEY_PREFIX", default_value = "github-events-rs")]
-    prefix: String,
+    /// First path element of the packed files in the bucket. No default: a
+    /// command with a wrong one reads or writes the objects of another
+    /// data directory. Needed when the command works on the bucket.
+    #[arg(long, env = "S3_KEY_PREFIX", value_parser = key_prefix)]
+    prefix: Option<String>,
     /// `{prefix}-daily` when not set
-    #[arg(long, env = "S3_DAILY_PREFIX")]
+    #[arg(long, env = "S3_DAILY_PREFIX", value_parser = key_prefix)]
     daily_prefix: Option<String>,
 }
 
+/// A prefix that names a place in the bucket: an empty one is the whole
+/// bucket, with the objects of every data directory.
+fn key_prefix(s: &str) -> Result<String, String> {
+    if s.is_empty() || s.starts_with('/') || s.ends_with('/') || s.contains("//") {
+        return Err(format!(
+            "{s:?} is not a key prefix such as github-events: not empty, no / at an end and no //"
+        ));
+    }
+    Ok(s.to_string())
+}
+
 impl Bucket {
-    fn daily(&self) -> String {
-        self.daily_prefix
-            .clone()
-            .unwrap_or_else(|| format!("{}-daily", self.prefix))
+    fn packed(&self) -> Result<&str> {
+        self.prefix.as_deref().context(
+            "S3_KEY_PREFIX is not set: the first path element of the packed files in the bucket",
+        )
+    }
+
+    fn daily(&self) -> Result<String> {
+        match &self.daily_prefix {
+            Some(daily) => Ok(daily.clone()),
+            None => Ok(format!("{}-daily", self.packed()?)),
+        }
     }
 
     fn open(&self) -> Result<object_store::aws::AmazonS3> {
@@ -116,7 +137,10 @@ enum Command {
         endpoint: Option<String>,
         #[arg(long, env = "AWS_REGION", default_value = "auto")]
         region: String,
-        #[arg(long, env = "S3_KEY_PREFIX", default_value = "github-events-rs")]
+        /// First path element of the packed files in the bucket. No default: a
+        /// command with a wrong one reads or writes the objects of another
+        /// data directory.
+        #[arg(long, env = "S3_KEY_PREFIX", value_parser = key_prefix)]
         prefix: String,
         /// Days that an uploaded file stays on the disk; 0 keeps all
         #[arg(long, env = "OCTOFLOW_RETENTION_DAYS", default_value_t = 30)]
@@ -180,7 +204,8 @@ enum Command {
         #[arg(
             long,
             env = "S3_SOURCE_DAILY_PREFIX",
-            default_value = "github-events-daily"
+            default_value = "github-events-daily",
+            value_parser = key_prefix
         )]
         source_daily_prefix: String,
         /// The first day of the history; 30 days before the first event
@@ -481,7 +506,7 @@ fn main() -> Result<()> {
             .enable_all()
             .build()
     };
-    // /metrics apart from the public routes, as the Go services have it
+    // /metrics apart from the public routes
     let metrics_listen = std::env::var("METRICS_LISTEN_ADDR").unwrap_or_default();
     match Cli::parse().command {
         Command::Ingest {
@@ -548,20 +573,15 @@ fn main() -> Result<()> {
         } => {
             let last = to.unwrap_or_else(admin::yesterday);
             let store = bucket.open()?;
+            let daily = bucket.daily()?;
             let runtime = runtime()?;
             let days: Vec<chrono::NaiveDate> = match (day, from) {
                 (Some(day), _) => vec![day],
                 (None, Some(from)) => from.iter_days().take_while(|d| *d <= last).collect(),
                 // the timer: also the days that it missed
-                (None, None) => runtime.block_on(admin::days_to_compact(&store, &bucket.daily())),
+                (None, None) => runtime.block_on(admin::days_to_compact(&store, &daily)),
             };
-            runtime.block_on(admin::compact(
-                &data_dir,
-                &store,
-                &bucket.daily(),
-                &days,
-                dry_run,
-            ))
+            runtime.block_on(admin::compact(&data_dir, &store, &daily, &days, dry_run))
         }
         Command::Import {
             data_dir,
@@ -570,7 +590,10 @@ fn main() -> Result<()> {
             from,
             files,
         } => {
-            let store = bucket.bucket.is_some().then(|| bucket.open()).transpose()?;
+            // files on the disk are the source: no look at the bucket then
+            let store = (files.is_empty() && bucket.bucket.is_some())
+                .then(|| bucket.open())
+                .transpose()?;
             let source = store.as_ref().map(|s| {
                 (
                     s as &dyn object_store::ObjectStore,
@@ -589,7 +612,7 @@ fn main() -> Result<()> {
             runtime()?.block_on(admin::restore(
                 &data_dir,
                 &store,
-                &bucket.prefix,
+                bucket.packed()?,
                 from,
                 dry_run,
             ))
@@ -621,14 +644,20 @@ fn main() -> Result<()> {
             };
             // without a bucket only the disk is wiped
             let store = bucket.bucket.is_some().then(|| bucket.open()).transpose()?;
-            let daily = bucket.daily();
-            let target = store.as_ref().map(|s| {
-                (
-                    s as &dyn object_store::ObjectStore,
-                    bucket.prefix.as_str(),
-                    Some(daily.as_str()),
-                )
-            });
+            let places = match &store {
+                Some(_) => Some((bucket.packed()?, bucket.daily()?)),
+                None => None,
+            };
+            let target = store
+                .as_ref()
+                .zip(places.as_ref())
+                .map(|(s, (packed, daily))| {
+                    (
+                        s as &dyn object_store::ObjectStore,
+                        *packed,
+                        Some(daily.as_str()),
+                    )
+                });
             runtime()?.block_on(admin::wipe(&data_dir, target, &selector, dry_run))
         }
         Command::Compare {

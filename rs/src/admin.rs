@@ -141,7 +141,7 @@ async fn compact_locked(
                 Ok(())
             })?;
             // about 64 MiB of payload per row group, as the daily file of
-            // the Go services. The rows of the last instant stay for the
+            // the Go services before. The rows of the last instant stay for the
             // next group, so that the order by id holds across groups.
             if bytes >= 64 << 20 {
                 let last_ts = group.last().map_or(0, |r| r.0.received_at_ms);

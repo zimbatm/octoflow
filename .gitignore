@@ -5,28 +5,6 @@
 result
 result-*
 
-# Binaries for programs and plugins
-*.exe
-*.exe~
-*.dll
-*.so
-*.dylib
-
-# Test binary, built with `go test -c`
-*.test
-
-# Output of the go coverage tool, specifically when used with LiteIDE
-*.out
-
-# Go workspace file
-go.work
-go.work.sum
-
-# Build output
-/bin/
-/dist/
-/build/
-
 # Environment files
 .env
 .env.local
@@ -43,17 +21,5 @@ go.work.sum
 .DS_Store
 Thumbs.db
 
-# Temporary files
-*.tmp
-*.temp
-
-# Configuration files with secrets
-configs/*.secret.yaml
-configs/*.secret.yml
-
-# Test coverage
-coverage.txt
-coverage.html
-
-# Local rustfs data
+# Local data of the Procfile: the data directory and rustfs
 .data/

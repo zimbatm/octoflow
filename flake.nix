@@ -1,5 +1,5 @@
 {
-  description = "octoflow: GitHub events into NATS JetStream, S3 and SSE";
+  description = "octoflow: the events of GitHub webhooks as SSE streams, Atom feeds and Parquet files";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs?ref=nixos-unstable";
