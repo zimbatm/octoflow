@@ -212,6 +212,10 @@ pub fn pack_segment(data: &Path, segment: &Path) -> Result<Option<PathBuf>> {
                 }
             }
             Ok(None) => break None,
+            // The disk could not read: the segment stays as it is, and
+            // the next try packs it. Only a record that is there and
+            // wrong is damage.
+            Err(e) if e.chain().any(|cause| cause.is::<std::io::Error>()) => return Err(e),
             Err(e) => break Some(format!("{e:#}")),
         }
     };

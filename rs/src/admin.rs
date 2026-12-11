@@ -354,7 +354,7 @@ pub async fn restore(
         .try_collect()
         .await
         .context("list the bucket")?;
-    let (mut got, mut bytes, mut newest) = (0, 0, 0);
+    let (mut got, mut have, mut bytes, mut newest) = (0, 0, 0, 0);
     for object in objects {
         let key = object.location.to_string();
         let Some(name) = key.rsplit('/').next() else {
@@ -366,7 +366,11 @@ pub async fn restore(
         let Some(day) = day_in_archive(prefix, &key) else {
             continue;
         };
-        if local.contains(&first) || from.is_some_and(|f| day < f) {
+        if from.is_some_and(|f| day < f) {
+            continue;
+        }
+        if local.contains(&first) {
+            have += 1;
             continue;
         }
         got += 1;
@@ -393,7 +397,7 @@ pub async fn restore(
         archive::write_cursor(data, newest)?;
     }
     println!(
-        "restore: {got} files, {bytes} bytes{}",
+        "restore: {got} files, {bytes} bytes, and {have} files were there{}",
         if dry_run { ", dry run" } else { "" }
     );
     Ok(())
@@ -438,7 +442,7 @@ fn names_account(payload: &[u8], id: u64) -> bool {
         match v {
             serde_json::Value::Object(o) => {
                 (o.get("login").is_some_and(|l| l.is_string())
-                    && o.get("id").and_then(|i| i.as_u64()) == Some(id))
+                    && o.get("id").and_then(json_id) == Some(id))
                     || o.values().any(|v| within(v, id))
             }
             serde_json::Value::Array(a) => a.iter().any(|v| within(v, id)),
@@ -448,23 +452,41 @@ fn names_account(payload: &[u8], id: u64) -> bool {
     serde_json::from_slice(payload).is_ok_and(|v| within(&v, id))
 }
 
+/// A GitHub id, which is a number or a string of digits.
+fn json_id(v: &serde_json::Value) -> Option<u64> {
+    v.as_u64().or_else(|| v.as_str()?.parse().ok())
+}
+
 /// An event on the relations of issues (`issue_dependencies`,
-/// `sub_issues` and their kind) that has the issue as one of its two
-/// sides. An issue of another repository with the same number is not it.
-fn issue_beside(kind: &str, payload: &[u8], repository: &str, number: u64) -> bool {
+/// `sub_issues` and their kind) that has the issue as one of its sides.
+/// A side can be of another repository than the event: `repo` is asked
+/// of the side, from `{side}_repo` when the payload has it.
+fn issue_beside(kind: &str, payload: &[u8], f: &Fields, repo: Option<&str>, number: u64) -> bool {
     if kind == "issue_comment" || !(kind.starts_with("issue_") || kind == "sub_issues") {
         return false;
     }
     let Ok(serde_json::Value::Object(top)) = serde_json::from_slice(payload) else {
         return false;
     };
-    let here = format!("/repos/{repository}");
-    top.values().any(|side| {
-        side.get("number").and_then(|n| n.as_u64()) == Some(number)
-            && side
-                .get("repository_url")
-                .and_then(|u| u.as_str())
-                .is_none_or(|u| u.ends_with(&here))
+    let here = format!("/repos/{}", f.repository);
+    top.iter().any(|(name, side)| {
+        if side.get("number").and_then(json_id) != Some(number) {
+            return false;
+        }
+        let Some(repo) = repo else {
+            return true;
+        };
+        let named = top
+            .get(&format!("{name}_repo"))
+            .and_then(|r| r.get("id"))
+            .and_then(json_id)
+            .map(|id| id.to_string());
+        let of_side = match (named, side.get("repository_url").and_then(|u| u.as_str())) {
+            (Some(id), _) => id,
+            (None, Some(url)) if !url.ends_with(&here) => return false,
+            _ => f.repository_id.clone(),
+        };
+        of_side == repo
     })
 }
 
@@ -488,9 +510,13 @@ impl Selector {
         // version does not have them all
         let f = extract(&e.event, &e.payload).unwrap_or_default();
         let kind = e.event.as_str();
+        // the repository of the issue, which need not be that of the event
+        let relation = self
+            .issue
+            .is_some_and(|n| issue_beside(kind, &e.payload, &f, self.repo.as_deref(), n));
         (self.ids.is_empty() || self.ids.contains(&e.id))
             && (self.events.is_empty() || self.events.iter().any(|t| t == kind))
-            && self.repo.as_ref().is_none_or(|r| *r == f.repository_id)
+            && (relation || self.repo.as_ref().is_none_or(|r| *r == f.repository_id))
             && self.org.as_ref().is_none_or(|o| *o == f.organization_id)
             && self
                 .user
@@ -500,10 +526,9 @@ impl Selector {
                     || f.prs.contains(&(n as u32))
                     || pr_beside(kind, &e.payload) == Some(n)
             })
-            && self.issue.is_none_or(|n| {
-                (is_issue_type(kind) && f.number == n)
-                    || issue_beside(kind, &e.payload, &f.repository, n)
-            })
+            && self
+                .issue
+                .is_none_or(|n| (is_issue_type(kind) && f.number == n) || relation)
             && self.from.is_none_or(|d| e.received_at_ms >= day_start(d))
             && self.from.is_none_or(|from| {
                 e.received_at_ms < day_start(self.to.unwrap_or(from) + chrono::Days::new(1))
@@ -832,7 +857,32 @@ mod tests {
         let blocked = r#"{"action":"blocked_by_added","blocked_issue":{"number":7,"repository_url":"https://api.github.com/repos/o/r"},"blocking_issue":{"number":9},"repository":{"id":1,"full_name":"o/r"}}"#;
         assert!(issue7.matches(&event("issue_dependencies", blocked)));
         let elsewhere = r#"{"blocked_issue":{"number":8},"blocking_issue":{"number":7,"repository_url":"https://api.github.com/repos/o/other"},"repository":{"id":1,"full_name":"o/r"}}"#;
-        assert!(!issue7.matches(&event("issue_dependencies", elsewhere)));
+        // with no repository, the number is enough, as for an issue event
+        assert!(issue7.matches(&event("issue_dependencies", elsewhere)));
+        let here7 = Selector {
+            issue: Some(7),
+            repo: Some("1".into()),
+            ..Default::default()
+        };
+        assert!(!here7.matches(&event("issue_dependencies", elsewhere)));
+        assert!(here7.matches(&event("issue_dependencies", blocked)));
+        // the issue of repository 5 in an event of repository 1
+        let a7 = Selector {
+            issue: Some(7),
+            repo: Some("5".into()),
+            ..Default::default()
+        };
+        let child = r#"{"action":"parent_issue_added","parent_issue":{"number":7},"parent_issue_repo":{"id":5},"sub_issue":{"number":12},"repository":{"id":1,"full_name":"o/b"}}"#;
+        assert!(a7.matches(&event("sub_issues", child)));
+        let b7 = Selector {
+            issue: Some(7),
+            repo: Some("1".into()),
+            ..Default::default()
+        };
+        assert!(!b7.matches(&event("sub_issues", child)));
+        // an id as a string
+        let owner = r#"{"repository":{"id":1,"owner":{"login":"a","id":"99"}}}"#;
+        assert!(author.matches(&event("push", owner)));
         // a comment of an issue with that number is not of the pull request
         let issue = r#"{"issue":{"number":7},"comment":{"body":"x"}}"#;
         assert!(!pr.matches(&event("issue_comment", issue)));

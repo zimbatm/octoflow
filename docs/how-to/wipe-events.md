@@ -111,12 +111,15 @@ in part:
   hook in GitHub), wait until the log is packed, and run it again.
 - A wipe finds the events that are on the disk. For an event that only
   the bucket still has, older than the retention, restore its days into
-  an empty directory and run the wipe on that directory. Restore from
-  the day **before** the day of the event, or with no `--from` when the
-  receiver packs less often than the default (`OCTOFLOW_ROTATE_SECS`):
+  an empty directory and run the wipe on that directory. Restore with no
+  `--from` to be sure. To restore less, begin at the day **before**
+  the day of the event:
   [`restore --from`](restore-from-the-archive.md) takes the files by
   the day of their first event, and the first events of a day are in a
-  file of the day before. Stop the daily timer and the backup of the host for that
+  file of the day before. That is enough for events that the receiver
+  packed with the default settings. A file of an import, or of a
+  receiver that packs less often (`OCTOFLOW_ROTATE_SECS`), can begin
+  days before its last event. Stop the daily timer and the backup of the host for that
   time (`systemctl stop octoflow-rs-compact.timer octoflow-rs-archive`,
   and wait for a daily run that is in progress): the wipe on the other
   directory does not know of them. The daily job writes the daily
