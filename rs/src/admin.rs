@@ -156,22 +156,7 @@ async fn compact_locked(
         days.iter()
             .any(|d| ms >= day_start(*d) && ms < day_start(*d + chrono::Days::new(1)))
     };
-    let mut segments = Vec::new();
-    for (first, path) in wal::list_segments(data)? {
-        match wal::read_segment(&path) {
-            Ok(segment) => segments.push((
-                first,
-                segment
-                    .events
-                    .into_iter()
-                    .filter(|e| wanted(e.received_at_ms))
-                    .collect::<Vec<_>>(),
-            )),
-            // packed and removed since the listing
-            Err(_) if !path.exists() => {}
-            Err(e) => return Err(e),
-        }
-    }
+    let segments = log_events(data, |e| wanted(e.received_at_ms))?;
     // the time of the first and the last row of each file
     let mut spans = Vec::new();
     let packed = wal::list_parquet(data)?;
@@ -180,8 +165,8 @@ async fn compact_locked(
     // the file only.
     let in_log: Vec<Event> = segments
         .into_iter()
-        .filter(|(first, _)| !packed.iter().any(|(a, b, _)| a <= first && first <= b))
-        .flat_map(|(_, events)| events)
+        .filter(|(first, _, _)| !packed.iter().any(|(a, b, _)| a <= first && first <= b))
+        .flat_map(|(_, _, events)| events)
         .collect();
     for (_, _, path) in packed {
         let ids = pack::read_ids(&path)?;
@@ -355,6 +340,9 @@ pub async fn restore(
         .await
         .context("list the bucket")?;
     let (mut got, mut have, mut bytes, mut newest) = (0, 0, 0, 0);
+    // an older version left a second object for some files, under the
+    // day that they were packed
+    let mut seen = HashSet::new();
     for object in objects {
         let key = object.location.to_string();
         let Some(name) = key.rsplit('/').next() else {
@@ -367,6 +355,9 @@ pub async fn restore(
             continue;
         };
         if from.is_some_and(|f| day < f) {
+            continue;
+        }
+        if !seen.insert(first) {
             continue;
         }
         if local.contains(&first) {
@@ -415,6 +406,10 @@ pub struct Selector {
     pub issue: Option<u64>,
     pub from: Option<NaiveDate>,
     pub to: Option<NaiveDate>,
+    /// Days whose daily file is searched in any case. A daily file can
+    /// have an event that no packed file has: the disk was lost after
+    /// the daily job and before the backup.
+    pub daily_days: Vec<NaiveDate>,
 }
 
 /// The pull request of an event that is not filed under it by its type:
@@ -523,7 +518,7 @@ impl Selector {
                 .is_none_or(|u| f.users.contains(&u) || names_account(&e.payload, u))
             && self.pr.is_none_or(|n| {
                 (is_pr_type(kind) && f.number == n)
-                    || f.prs.contains(&(n as u32))
+                    || u32::try_from(n).is_ok_and(|n| f.prs.contains(&n))
                     || pr_beside(kind, &e.payload) == Some(n)
             })
             && self
@@ -624,23 +619,43 @@ fn write_text(data: &Path, path: &Path, text: &str) -> Result<()> {
     Ok(())
 }
 
-/// The matches of the selector in each log segment.
-fn waiting_in_segments(data: &Path, selector: &Selector) -> Result<Vec<(PathBuf, usize)>> {
+/// The events of each log segment that `keep` takes, with the first
+/// sequence of the segment.
+///
+/// A closed segment that cannot be read to its end is an error: an
+/// event after that place would be missed, and the packer puts such a
+/// segment away in its next round. The open segment can end in a record
+/// that the receiver is writing.
+fn log_events(
+    data: &Path,
+    keep: impl Fn(&Event) -> bool,
+) -> Result<Vec<(u64, PathBuf, Vec<Event>)>> {
+    let listed = wal::list_segments(data)?;
+    let open = listed.len().saturating_sub(1);
     let mut found = Vec::new();
-    for (_, path) in wal::list_segments(data)? {
-        let matches = match wal::read_segment(&path) {
-            Ok(segment) => segment
-                .events
-                .iter()
-                .filter(|e| selector.matches(e))
-                .count(),
+    for (i, (first, path)) in listed.into_iter().enumerate() {
+        match wal::read_segment(&path) {
+            Ok(segment) => {
+                if let (Some(why), true) = (&segment.damage, i < open) {
+                    bail!("{} cannot be read to its end ({why}): run again when the packer has taken it", path.display());
+                }
+                let events = segment.events.into_iter().filter(|e| keep(e)).collect();
+                found.push((first, path, events));
+            }
             // packed and removed since the listing
-            Err(_) if !path.exists() => continue,
+            Err(_) if !path.exists() => {}
             Err(e) => return Err(e),
-        };
-        found.push((path, matches));
+        }
     }
     Ok(found)
+}
+
+/// The matches of the selector in each log segment.
+fn waiting_in_segments(data: &Path, selector: &Selector) -> Result<Vec<(PathBuf, usize)>> {
+    Ok(log_events(data, |e| selector.matches(e))?
+        .into_iter()
+        .map(|(_, path, events)| (path, events.len()))
+        .collect())
 }
 
 /// Removes the selected events from the packed files, from the bucket
@@ -776,6 +791,10 @@ pub async fn wipe(
         }
         fs::rename(&tmp, &named)?;
         fs::File::open(&dir)?.sync_all()?;
+    }
+    if !dry_run && !selector.daily_days.is_empty() {
+        days.extend(&selector.daily_days);
+        write_owed_days(data, &this, &days)?;
     }
     println!(
         "wipe: {wiped} events in {files} files{}",
@@ -1061,6 +1080,37 @@ mod tests {
             ids_of(&store, dir.path(), days[3]).await,
             ["d8-a", "d8-b", "d8-last"]
         );
+    }
+
+    #[tokio::test]
+    async fn a_wipe_searches_a_named_day_that_no_packed_file_leads_to() {
+        let dir = tempfile::tempdir().unwrap();
+        let day = NaiveDate::from_ymd_opt(2026, 12, 6).unwrap();
+        let t = day_start(day);
+        let mut w = Writer::open(dir.path()).unwrap();
+        for (n, ms, id) in [(0, t + 10, "kept"), (1, t + 20, "secret")] {
+            w.append(at(n, ms, id)).unwrap();
+            let seg = rotated(&mut w);
+            pack::pack_segment(dir.path(), &seg).unwrap();
+        }
+        let store = InMemory::new();
+        compact(dir.path(), &store, "daily", Some(&[day]), false)
+            .await
+            .unwrap();
+        // the disk is lost before the backup sent the file of the event
+        let (_, _, lost) = wal::list_parquet(dir.path()).unwrap().remove(1);
+        fs::remove_file(lost).unwrap();
+        let there = Some((&store as &dyn ObjectStore, "events", Some("daily")));
+        let mut selector = Selector {
+            ids: vec!["secret".into()],
+            ..Default::default()
+        };
+        wipe(dir.path(), "", there, &selector, false).await.unwrap();
+        assert_eq!(ids_of(&store, dir.path(), day).await, ["kept", "secret"]);
+        selector.daily_days = vec![day];
+        wipe(dir.path(), "", there, &selector, false).await.unwrap();
+        assert_eq!(ids_of(&store, dir.path(), day).await, ["kept"]);
+        assert!(!wipe_pending(dir.path()));
     }
 
     #[tokio::test]

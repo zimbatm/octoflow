@@ -34,6 +34,7 @@ Every selector given must match. At least one is required.
 | `--user ID` | every event that names the account in any place of its payload: an object with a `login` and that `id`. That is the sender, an author, an assignee, a reviewer, a member of a team, and also the owner of the repository. This is more than the user route shows. Count with `--dry-run` first |
 | `--pr N`, `--issue N` | a pull request or an issue; combine with `--repo`. `--issue` takes the events of the issue, its comments, and the events on its relations to other issues (dependencies, sub-issues). `--pr` takes the events of the pull request, the comments in its conversation, its review threads and the CI events that name it. A CI event that is on the route only by its head commit stays; select it with `--id` |
 | `--from DATE`, `--to DATE` | UTC days, inclusive, by `received_at`; `--to` needs `--from` |
+| `--daily-day DATE,DATE` | no selector: days whose daily file the wipe searches in any case. See "After a lost disk" |
 
 ## 3. Count first
 
@@ -85,6 +86,19 @@ in part:
   file on the disk is not. The backup then puts the file over the
   object again, if it had not sent that file before. Run the wipe
   again later, for the disk and the bucket, to take the events out.
+
+## After a lost disk
+
+A wipe goes to the daily file of each day where it found an event in
+the packed files. After a restore, a daily file can have an event that
+no packed file has: the daily job wrote it, and the disk was lost
+before the backup sent its packed file. Name the days of such an event
+with `--daily-day`, and the wipe searches their daily files with the
+same selector:
+
+```console
+$ octoflow-rs wipe --id 5f0c... --daily-day 2026-12-03
+```
 
 ## What a wipe does
 

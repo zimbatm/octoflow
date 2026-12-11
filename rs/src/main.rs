@@ -244,6 +244,10 @@ enum Command {
         /// The day of --from when not set
         #[arg(long, value_parser = date, requires = "from")]
         to: Option<chrono::NaiveDate>,
+        /// Days whose daily file is searched also when no packed file
+        /// has a match, separated by commas
+        #[arg(long, value_parser = date, value_delimiter = ',')]
+        daily_day: Vec<chrono::NaiveDate>,
         #[arg(long)]
         dry_run: bool,
     },
@@ -635,6 +639,7 @@ fn main() -> Result<()> {
             issue,
             from,
             to,
+            daily_day,
             dry_run,
         } => {
             let selector = admin::Selector {
@@ -647,6 +652,7 @@ fn main() -> Result<()> {
                 issue,
                 from,
                 to,
+                daily_days: daily_day,
             };
             // without a bucket only the disk is wiped
             let store = bucket.bucket.is_some().then(|| bucket.open()).transpose()?;

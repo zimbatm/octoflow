@@ -230,6 +230,8 @@ pub fn read_segment(path: &Path) -> Result<Segment> {
                     damage: None,
                 })
             }
+            // the disk could not read: that says nothing about the record
+            Err(e) if e.chain().any(|cause| cause.is::<std::io::Error>()) => return Err(e),
             Err(e) => {
                 return Ok(Segment {
                     events,
