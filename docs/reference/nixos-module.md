@@ -9,7 +9,7 @@
 |---|---|---|---|
 | `enable` | bool | `false` | run Octoflow |
 | `package` | package | `octoflow-rs` of the flake | the binary |
-| `webPackage` | package | `web` of the flake | directory with the landing page and `robots.txt`, served by nginx. It is apart from `package`, so a change to the page restarts no unit |
+| `webPackage` | package | `web` of the flake | directory with the landing page and `robots.txt`, served by nginx. Its `headers.conf`, when it has one, is included where nginx serves the page: the package of the flake writes a content security policy there, with the hash of the one script of the page. It is apart from `package`, so a change to the page restarts no unit |
 | `environment` | attrs of strings | `{}` | environment of every unit, for example `DISPATCH_USER_SKIP_EVENTS` |
 | `domain` | string or null | `null` | when set, nginx serves it with ACME: the landing page at `/`, `= /webhook` to the receiver, `/feed` to the readers through a cache, everything else to the readers with buffering off and a 1 h read timeout |
 | `webhook.listen` | string | `127.0.0.1:8190` | address of the receiver; systemd holds it |
@@ -84,7 +84,7 @@ With `domain` set, nginx terminates TLS and has these locations:
 | Location | Goes to | Notes |
 |---|---|---|
 | `= /webhook` | the receiver | bodies up to 25 MB; its own log format; no rate limit, because GitHub does not retry |
-| `= /` | the landing page | a file of `webPackage` |
+| `= /` | the landing page | a file of `webPackage`, with its content security policy, `X-Content-Type-Options`, `Referrer-Policy` and `Strict-Transport-Security` (180 days) |
 | `= /robots.txt` | a file of `webPackage` | keeps crawlers off the API; the feeds stay open for feed readers |
 | `/feed` | the readers | a cache of one minute for each feed, compression, at most 10 requests in a second for one address |
 | `/` | the readers | no buffering, 1 h read timeout, at most 20 connections and 10 requests in a second for one address |

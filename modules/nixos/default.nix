@@ -564,6 +564,12 @@ in
         locations."= /" = {
           root = "${cfg.webPackage}";
           tryFiles = "/index.html =404";
+          # The policy of the page comes with the page: it has the hash
+          # of its script. A package without that file has no policy.
+          extraConfig = ''
+            include ${cfg.webPackage}/headers.con[f];
+            add_header Strict-Transport-Security "max-age=15552000" always;
+          '';
         };
         # keeps crawlers off the API; the page and the feeds stay open
         locations."= /robots.txt".root = "${cfg.webPackage}";
