@@ -561,6 +561,19 @@ pkgs.testers.runNixOSTest {
           assert head.startswith(f"http/1.1 {status}") and "access-control-allow-origin: *" in head, head
       # the landing page asks the server whether it has feeds
       machine.succeed(f"{ask} -f http://127.0.0.1/site | jq -e '.feeds == true'")
+      # The page comes with a policy that lets only its own script run.
+      # The hash is made again here, from the page as nginx serves it.
+      import base64, hashlib, re
+      page = machine.succeed(f"{ask} -f http://127.0.0.1/")
+      scripts = re.findall(r"<script>(.*?)</script>", page, re.S)
+      assert len(scripts) == 1, f"the page has {len(scripts)} scripts"
+      digest = base64.b64encode(hashlib.sha256(scripts[0].encode()).digest()).decode()
+      head = machine.succeed(f"{ask} -o /dev/null -D - http://127.0.0.1/")
+      assert f"script-src 'sha256-{digest}';" in head, f"the policy does not name the script: {digest}\n{head}"
+      for line in ["default-src 'none'", "frame-ancestors 'none'", "X-Content-Type-Options: nosniff", "Referrer-Policy: no-referrer", "Strict-Transport-Security: max-age="]:
+        assert line in head, f"no {line} in {head}"
+      # only the page: an answer of the API has no policy of a page
+      assert "content-security-policy" not in head_of("http://127.0.0.1/site")
       # the feeds of the site, for the import of a feed reader
       opml = ET.fromstring(machine.succeed(f"{ask} -f http://127.0.0.1/feeds.opml"))
       urls = [o.get("xmlUrl") for o in opml.iter("outline")]
