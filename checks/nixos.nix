@@ -697,6 +697,21 @@ pkgs.testers.runNixOSTest {
       failed = machine.succeed("systemctl list-units 'octoflow-rs-*' --state=failed --no-legend | wc -l").strip()
       assert failed == "0", "a unit failed after the import"
 
+    with subtest("a stop in the middle of a start is a clean stop, and leaves no sequence out"):
+      machine.wait_until_succeeds("curl -sf http://127.0.0.1:9190/metrics | grep -q '^octoflow_wal_next_sequence '", timeout=30)
+      before = next_sequence()
+      # A second restart meets the receiver in its start, as a deploy can.
+      # The moment is short, so the delay goes through a range. systemd
+      # counts the starts of a unit; that count is set back each time.
+      for ms in range(0, 150, 5):
+        machine.succeed(
+          "systemctl reset-failed octoflow-rs-ingest.service octoflow-rs-ingest.socket 2>/dev/null; "
+          f"systemctl restart octoflow-rs-ingest.service; sleep {ms / 1000}; systemctl restart octoflow-rs-ingest.service"
+        )
+        machine.wait_until_succeeds("curl -sf http://127.0.0.1:9190/metrics | grep -q '^octoflow_wal_next_sequence '", timeout=30)
+        after = next_sequence()
+        assert after == before, f"the next sequence went from {before} to {after} with no delivery, with a second restart {ms} ms after the first"
+
     with subtest("the receiver starts again under deliveries, and GitHub gets no refusal"):
       machine.succeed(
         "rm -f /tmp/first.codes; (for i in $(seq 1 40); do "

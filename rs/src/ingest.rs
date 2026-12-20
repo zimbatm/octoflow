@@ -412,6 +412,14 @@ pub async fn run(cfg: Config) -> Result<()> {
     if cfg.secret.is_empty() && std::env::var("WEBHOOK_ALLOW_UNSIGNED").as_deref() != Ok("true") {
         anyhow::bail!("WEBHOOK_SECRET is not set; set WEBHOOK_ALLOW_UNSIGNED=true to accept unsigned deliveries");
     }
+    // Before the start takes the mark of a clean stop away. A stop that
+    // comes in the middle of the start, as a second restart in a deploy,
+    // then waits for the end of the start and is a clean stop. With the
+    // default action the process would end there with no mark, and the
+    // next start would leave a million sequences out for nothing.
+    use tokio::signal::unix::{signal, SignalKind};
+    let mut term = signal(SignalKind::terminate())?;
+    let mut interrupt = signal(SignalKind::interrupt())?;
     let mut writer = wal::Writer::open_from(&cfg.data, cfg.first_seq)?;
     // what a packer that was killed left behind
     for entry in std::fs::read_dir(wal::parquet_dir(&cfg.data))?.flatten() {
@@ -496,7 +504,12 @@ pub async fn run(cfg: Config) -> Result<()> {
     let listener = listener(&listen)?;
     eprintln!("ingest: listening on {}", listener.local_addr()?);
     axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown())
+        .with_graceful_shutdown(async move {
+            tokio::select! {
+                _ = term.recv() => {}
+                _ = interrupt.recv() => {}
+            }
+        })
         .await?;
     state.wal.lock().unwrap().close()?;
     Ok(())
